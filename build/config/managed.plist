@@ -55,7 +55,7 @@
 			<key>name</key>
 			<string>claude-sonnet-5</string>
 			<key>prefer1m</key>
-			<false/>
+			<true/>
 			<key>supports1m</key>
 			<true/>
 		</dict>
@@ -67,7 +67,7 @@
 			<key>name</key>
 			<string>claude-opus-5</string>
 			<key>prefer1m</key>
-			<false/>
+			<true/>
 			<key>supports1m</key>
 			<true/>
 		</dict>
@@ -79,7 +79,7 @@
 			<key>name</key>
 			<string>claude-haiku-4-5</string>
 			<key>prefer1m</key>
-			<false/>
+			<true/>
 			<key>supports1m</key>
 			<true/>
 		</dict>
@@ -91,7 +91,7 @@
 			<key>name</key>
 			<string>claude-opus-4-8</string>
 			<key>prefer1m</key>
-			<false/>
+			<true/>
 			<key>supports1m</key>
 			<true/>
 		</dict>

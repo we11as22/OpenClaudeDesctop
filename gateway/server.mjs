@@ -22,6 +22,9 @@ const keys = () => ({ ...loadKeys(), ...process.env });
 function json(res, code, obj) { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); }
 const errBody = (type, message) => ({ type: 'error', error: { type, message } });
 const short = (v, n = 200) => String(v == null ? '' : (v.message || v)).replace(/\s+/g, ' ').slice(0, n);
+// Reasoning controls a client may send: output_config.effort (Claude Code/Desktop), reasoning_effort, thinking.type.
+const effortOf = (b) => { const e = b && b.output_config && typeof b.output_config === 'object' ? b.output_config.effort : undefined; const v = e ?? (b && b.reasoning_effort); return typeof v === 'string' ? v.trim().toLowerCase() : ''; };
+const thinkingOf = (b) => (b && b.thinking && typeof b.thinking === 'object' && typeof b.thinking.type === 'string') ? b.thinking.type : '';
 
 // ---------- routing config (providers.json, hot-reloaded when the file's mtime changes) ----------
 const BUILTIN_CONFIG = {
@@ -40,6 +43,7 @@ function normalizeConfig(raw) {
     p.id = id;
     p.baseUrl = String(p.baseUrl || '').replace(/\/+$/, '');
     p.blockedCountries = (Array.isArray(p.blockedCountries) ? p.blockedCountries : []).map((c) => String(c).trim().toUpperCase()).filter(Boolean);
+    p.protocol = String(p.protocol || 'anthropic').toLowerCase() === 'openai' ? 'openai' : 'anthropic';
   }
   for (const [id, r] of Object.entries(cfg.routes)) { r.id = id; r.provider = String(r.provider || 'minimax'); if (!r.upstreamModel) r.upstreamModel = id; }
   if (!cfg.defaultRoute || !cfg.routes[cfg.defaultRoute]) {
@@ -128,6 +132,321 @@ async function geoDecision(cfg, providerId, provider, ctx) {
   return { allowed: true, state: 'ok' };
 }
 
+// ---------- OPENAI-PROTOCOL TRANSLATION (Anthropic /v1/messages <-> OpenAI /chat/completions) ----------
+// Used for providers with protocol "openai" (e.g. self-hosted vLLM: alfa -> qwen4-35b-a3b).
+const newId = (p) => p + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+
+function flattenText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return content == null ? '' : String(content);
+  return content.map((b) => {
+    if (typeof b === 'string') return b;
+    if (b && b.type === 'text') return String(b.text || '');
+    if (b && b.type === 'image') return '[image]';
+    return '';
+  }).filter(Boolean).join('\n');
+}
+
+function blockToOpenAIParts(blocks) {
+  // Anthropic content blocks (user side) -> OpenAI content parts (text + image_url)
+  const parts = [];
+  for (const b of blocks) {
+    if (typeof b === 'string') { if (b) parts.push({ type: 'text', text: b }); continue; }
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text') { if (b.text) parts.push({ type: 'text', text: String(b.text) }); }
+    else if (b.type === 'image' && b.source) {
+      if (b.source.type === 'base64' && b.source.data) parts.push({ type: 'image_url', image_url: { url: 'data:' + (b.source.media_type || 'image/png') + ';base64,' + b.source.data } });
+      else if (b.source.type === 'url' && b.source.url) parts.push({ type: 'image_url', image_url: { url: b.source.url } });
+    }
+    // documents / other block types are ignored
+  }
+  return parts;
+}
+
+function anthropicToOpenAI(body, upstreamModel) {
+  const messages = [];
+  // system prompt (string or array of text blocks)
+  if (typeof body.system === 'string') { if (body.system) messages.push({ role: 'system', content: body.system }); }
+  else if (Array.isArray(body.system)) {
+    const t = body.system.map((b) => (typeof b === 'string' ? b : (b && b.type === 'text' ? b.text : ''))).filter(Boolean).join('\n\n');
+    if (t) messages.push({ role: 'system', content: t });
+  }
+  const inMsgs = Array.isArray(body.messages) ? body.messages : [];
+  for (const m of inMsgs) {
+    if (!m || typeof m !== 'object') continue;
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    const content = m.content;
+    if (role === 'assistant') {
+      if (typeof content === 'string') { messages.push({ role: 'assistant', content }); continue; }
+      const blocks = Array.isArray(content) ? content : [];
+      const text = blocks.filter((b) => b && b.type === 'text').map((b) => String(b.text || '')).join('');
+      const toolCalls = [];
+      for (const b of blocks) {
+        if (!b || b.type !== 'tool_use') continue;
+        const args = b.input === undefined ? '{}' : (typeof b.input === 'string' ? b.input : JSON.stringify(b.input));
+        toolCalls.push({ id: b.id || newId('call'), type: 'function', function: { name: b.name || '', arguments: args } });
+      }
+      const out = { role: 'assistant', content: text || (toolCalls.length ? null : '') };
+      if (toolCalls.length) out.tool_calls = toolCalls;
+      messages.push(out);
+      continue;
+    }
+    // user message: tool_result blocks become OpenAI "tool" messages; remaining blocks become the user content
+    if (typeof content === 'string') { messages.push({ role: 'user', content }); continue; }
+    const blocks = Array.isArray(content) ? content : [];
+    const toolMsgs = [];
+    const rest = [];
+    for (const b of blocks) {
+      if (b && typeof b === 'object' && b.type === 'tool_result') {
+        toolMsgs.push({ role: 'tool', tool_call_id: b.tool_use_id || '', content: flattenText(b.content) });
+      } else rest.push(b);
+    }
+    for (const tm of toolMsgs) messages.push(tm);
+    if (rest.length) {
+      // only text => plain string (max compatibility); images => parts array with image_url data URLs
+      const hasImage = rest.some((b) => b && b.type === 'image');
+      const parts = blockToOpenAIParts(rest);
+      if (parts.length || !toolMsgs.length) {
+        if (hasImage) messages.push({ role: 'user', content: parts });
+        else messages.push({ role: 'user', content: parts.map((p) => p.text || '').join('\n') });
+      }
+    }
+  }
+  const out = { model: upstreamModel, messages };
+  if (Array.isArray(body.tools) && body.tools.length) {
+    // only custom tools (Anthropic {name, description, input_schema}); skip built-in server tools that carry a type
+    const tools = body.tools.filter((t) => t && typeof t === 'object' && t.name && !t.type).map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: String(t.description || ''), parameters: (t.input_schema && typeof t.input_schema === 'object') ? t.input_schema : { type: 'object', properties: {} } },
+    }));
+    if (tools.length) {
+      out.tools = tools;
+      const tc = body.tool_choice;
+      if (tc && typeof tc === 'object') {
+        if (tc.type === 'auto') out.tool_choice = 'auto';
+        else if (tc.type === 'any') out.tool_choice = 'required';
+        else if (tc.type === 'none') out.tool_choice = 'none';
+        else if (tc.type === 'tool' && tc.name) out.tool_choice = { type: 'function', function: { name: tc.name } };
+        if (tc.disable_parallel_tool_use === true) out.parallel_tool_calls = false;
+      }
+    }
+  }
+  if (Number.isFinite(Number(body.max_tokens))) out.max_tokens = Number(body.max_tokens);
+  if (Number.isFinite(Number(body.temperature))) out.temperature = Number(body.temperature);
+  if (Number.isFinite(Number(body.top_p))) out.top_p = Number(body.top_p);
+  if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) out.stop = body.stop_sequences;
+  // Qwen/vLLM (model family specific): only spend tokens on reasoning when the Anthropic request asked for thinking.
+  // Clients express reasoning effort as output_config.effort (Claude Code/Desktop), reasoning_effort, or
+  // thinking:{type:enabled|adaptive}; any of the three turns thinking on. Without this the model burns its
+  // token budget on hidden reasoning and short max_tokens replies come back empty.
+  const think = body.thinking && typeof body.thinking === 'object' ? body.thinking : null;
+  const effortRaw = (body.output_config && typeof body.output_config === 'object' ? body.output_config.effort : undefined) ?? body.reasoning_effort;
+  const effort = typeof effortRaw === 'string' ? effortRaw.trim().toLowerCase() : '';
+  const effortLevel = ({ max: 'high', xhigh: 'high', high: 'high', medium: 'medium', low: 'low' })[effort];
+  const thinkingOn = !!(think && (think.type === 'enabled' || think.type === 'adaptive')) || !!effortLevel;
+  out.chat_template_kwargs = { enable_thinking: thinkingOn };
+  if (thinkingOn && effortLevel) out.reasoning_effort = effortLevel;
+  const stream = !!body.stream;
+  out.stream = stream;
+  if (stream) out.stream_options = { include_usage: true };
+  return out;
+}
+
+const mapStopReason = (fr, hasToolUse) => (hasToolUse || fr === 'tool_calls' || fr === 'function_call') ? 'tool_use' : fr === 'length' ? 'max_tokens' : 'end_turn';
+
+function usageFromOpenAI(u) {
+  const usage = u || {};
+  const cached = Number((usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0) || 0;
+  const prompt = Number(usage.prompt_tokens || 0) || 0;
+  return { input_tokens: Math.max(0, prompt - cached), output_tokens: Number(usage.completion_tokens || 0) || 0, cache_read_input_tokens: cached, cache_creation_input_tokens: 0 };
+}
+
+function parseToolArgs(args) {
+  if (args && typeof args === 'object') return args;
+  const s = typeof args === 'string' ? args.trim() : '';
+  if (!s) return {};
+  try { const v = JSON.parse(s); return (v && typeof v === 'object' && !Array.isArray(v)) ? v : { value: v }; } catch { return { _raw_arguments: s }; }
+}
+
+function openAIToAnthropic(j, meta) {
+  const choice = (j && j.choices && j.choices[0]) || {};
+  const msg = choice.message || {};
+  const content = [];
+  const reasoning = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : (typeof msg.reasoning === 'string' ? msg.reasoning : '');
+  if (reasoning) content.push({ type: 'thinking', thinking: reasoning, signature: fakeSignature() });
+  const text = typeof msg.content === 'string' ? msg.content : Array.isArray(msg.content) ? msg.content.map((p) => (typeof p === 'string' ? p : (p && p.text) || '')).join('') : '';
+  if (text) content.push({ type: 'text', text });
+  const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  for (const tc of toolCalls) {
+    const fn = tc.function || {};
+    content.push({ type: 'tool_use', id: tc.id || newId('toolu'), name: fn.name || '', input: parseToolArgs(fn.arguments) });
+  }
+  if (!content.length) content.push({ type: 'text', text: '' });
+  return {
+    id: 'msg_' + String((j && j.id) || newId('gw')),
+    type: 'message', role: 'assistant', model: meta.reqModel || meta.upstreamModel,
+    content, stop_reason: mapStopReason(choice.finish_reason, toolCalls.length > 0), stop_sequence: null,
+    usage: usageFromOpenAI(j && j.usage),
+  };
+}
+
+const fakeSignature = () => { let s = ''; for (let i = 0; i < 64; i++) s += '0123456789abcdef'[Math.floor(Math.random() * 16)]; return s; };
+
+function sseWrite(res, event, data) {
+  res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
+}
+
+async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys }) {
+  if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=openai'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
+  // API key is optional for OpenAI-protocol providers: alfa (self-hosted vLLM) needs no auth at all.
+  const key = provider.apiKeyEnv ? (keys[provider.apiKeyEnv] || '') : '';
+  const oaReq = anthropicToOpenAI(jsonBody, upstreamModel);
+  const stream = !!oaReq.stream;
+  const headers = { 'content-type': 'application/json', accept: stream ? 'text/event-stream' : 'application/json' };
+  if (key) headers.authorization = 'Bearer ' + key;
+  const meta = { reqModel, upstreamModel, routeId };
+  try {
+    const upstream = await fetch(provider.baseUrl + '/chat/completions', { method: 'POST', headers, body: JSON.stringify(oaReq) });
+    log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=openai');
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => '');
+      log('UPERR', upstream.status, errText.slice(0, 400));
+      let msg = errText.slice(0, 800);
+      try { const ej = JSON.parse(errText); msg = (ej.error && (ej.error.message || ej.error)) || msg; } catch {}
+      return json(res, upstream.status, errBody('api_error', 'upstream ' + providerId + ': ' + (typeof msg === 'string' ? msg : JSON.stringify(msg))));
+    }
+    if (!stream) {
+      const j = await upstream.json();
+      const out = openAIToAnthropic(j, meta);
+      json(res, 200, out);
+      log('DONE', 200, 'provider=' + providerId, 'proto=openai', 'stop=' + out.stop_reason, 'in=' + out.usage.input_tokens, 'out=' + out.usage.output_tokens, 'tool_use=' + out.content.filter((b) => b.type === 'tool_use').length);
+      return;
+    }
+    // ----- streaming: OpenAI SSE chunks -> Anthropic SSE event sequence -----
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    const msgId = 'msg_' + newId('gw');
+    let blockIndex = 0;
+    let open = []; // { index, type, sig? } blocks started but not yet stopped
+    let textBlock = null; // currently open text block index
+    let thinkingBlock = null; // currently open thinking block index
+    let finishReason = null;
+    let usageRaw = null;
+    const tools = new Map(); // openai tool_calls[].index -> { k, index, id, name, args, started }
+    const startBlock = (cb) => { const idx = blockIndex++; sseWrite(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: cb }); open.push({ index: idx, type: cb.type }); return idx; };
+    const closeThinking = () => {
+      if (thinkingBlock === null) return;
+      const tb = open.find((b) => b.index === thinkingBlock);
+      if (tb) { sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: tb.index, delta: { type: 'signature_delta', signature: tb.sig || fakeSignature() } }); sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: tb.index }); open = open.filter((b) => b.index !== tb.index); }
+      thinkingBlock = null;
+    };
+    const stopOpen = () => {
+      closeThinking();
+      for (const b of open.slice().sort((a, b) => a.index - b.index)) sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: b.index });
+      open = []; textBlock = null; thinkingBlock = null;
+    };
+    sseWrite(res, 'message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+    const handleDelta = (chunk) => {
+      if (chunk && chunk.usage) usageRaw = chunk.usage;
+      const choice = (chunk && chunk.choices && chunk.choices[0]) || null;
+      if (!choice) return;
+      const d = choice.delta || {};
+      const reasoning = typeof d.reasoning_content === 'string' ? d.reasoning_content : (typeof d.reasoning === 'string' ? d.reasoning : '');
+      if (reasoning) {
+        if (thinkingBlock === null) {
+          if (textBlock !== null || open.some((b) => b.type === 'tool_use')) stopOpen();
+          thinkingBlock = startBlock({ type: 'thinking', thinking: '', signature: '' });
+          const tb = open.find((b) => b.index === thinkingBlock); if (tb) tb.sig = fakeSignature();
+        }
+        sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: thinkingBlock, delta: { type: 'thinking_delta', thinking: reasoning } });
+      }
+      if (typeof d.content === 'string' && d.content) {
+        if (thinkingBlock !== null) closeThinking();
+        if (textBlock === null) {
+          if (open.some((b) => b.type === 'tool_use')) stopOpen();
+          textBlock = startBlock({ type: 'text', text: '' });
+        }
+        sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: textBlock, delta: { type: 'text_delta', text: d.content } });
+      }
+      if (Array.isArray(d.tool_calls)) {
+        for (const tc of d.tool_calls) {
+          const k = Number.isInteger(tc.index) ? tc.index : 0;
+          let e = tools.get(k);
+          if (!e) { e = { k, index: -1, id: '', name: '', args: '', started: false }; tools.set(k, e); }
+          if (tc.id) e.id = tc.id;
+          const fn = tc.function || {};
+          if (typeof fn.name === 'string' && fn.name) { if (!e.name) e.name = fn.name; else if (fn.name !== e.name && !e.name.startsWith(fn.name)) e.name += fn.name; }
+          if (typeof fn.arguments === 'string' && fn.arguments) e.args += fn.arguments;
+          if (!e.started && e.name) {
+            // close the text block before the first tool_use block (tool blocks stay open until finish)
+            if (thinkingBlock !== null) closeThinking();
+            if (textBlock !== null) { sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: textBlock }); open = open.filter((b) => b.index !== textBlock); textBlock = null; }
+            e.index = startBlock({ type: 'tool_use', id: e.id || newId('toolu'), name: e.name, input: {} });
+            e.started = true;
+            if (e.args) sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: e.index, delta: { type: 'input_json_delta', partial_json: e.args } });
+          } else if (e.started && typeof fn.arguments === 'string' && fn.arguments) {
+            sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: e.index, delta: { type: 'input_json_delta', partial_json: fn.arguments } });
+          }
+        }
+      }
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+    };
+    const processData = (raw) => {
+      const dataLines = raw.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart());
+      if (!dataLines.length) return false;
+      const data = dataLines.join('\n');
+      if (data === '[DONE]') return true;
+      let j; try { j = JSON.parse(data); } catch { return false; }
+      if (j && j.error) throw new Error('upstream stream error: ' + short(j.error.error || j.error.message || j.error, 300));
+      handleDelta(j);
+      return false;
+    };
+    const decoder = new TextDecoder();
+    let buf = '';
+    let done = false;
+    try {
+      if (upstream.body) {
+        for await (const chunk of upstream.body) {
+          buf += decoder.decode(chunk, { stream: true });
+          let sep;
+          while ((sep = buf.search(/\r?\n\r?\n/)) !== -1) {
+            const raw = buf.slice(0, sep);
+            buf = buf.slice(sep + (buf[sep] === '\r' ? 4 : 2));
+            if (processData(raw)) { done = true; break; }
+          }
+          if (done) break;
+        }
+      }
+      if (!done) { buf += decoder.decode(); if (buf.trim()) processData(buf); }
+    } catch (e) {
+      // mid-stream failure: Anthropic SSE error event, then close the stream
+      log('ERR', short(e, 300), 'provider=' + providerId, 'proto=openai');
+      try { sseWrite(res, 'error', errBody('api_error', 'upstream stream error: ' + short(e, 200))); } catch {}
+      try { res.end(); } catch {}
+      log('DONE', 500, 'provider=' + providerId, 'proto=openai', 'stream_error');
+      return;
+    }
+    // flush tool calls whose name never arrived, then close every open block
+    for (const e of [...tools.values()].sort((a, b) => a.k - b.k)) {
+      if (!e.started) {
+        e.index = startBlock({ type: 'tool_use', id: e.id || newId('toolu'), name: e.name || 'unknown', input: {} });
+        e.started = true;
+        if (e.args) sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: e.index, delta: { type: 'input_json_delta', partial_json: e.args } });
+      }
+    }
+    stopOpen();
+    const hasTool = [...tools.values()].some((e) => e.started);
+    const stopReason = mapStopReason(finishReason, hasTool);
+    const u = usageFromOpenAI(usageRaw);
+    sseWrite(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { input_tokens: u.input_tokens, output_tokens: u.output_tokens, cache_read_input_tokens: u.cache_read_input_tokens, cache_creation_input_tokens: 0 } });
+    sseWrite(res, 'message_stop', { type: 'message_stop' });
+    res.end();
+    log('DONE', 200, 'provider=' + providerId, 'proto=openai', 'stream', 'stop=' + stopReason, 'in=' + u.input_tokens, 'out=' + u.output_tokens, 'tool_use=' + (hasTool ? tools.size : 0));
+  } catch (e) {
+    log('ERR', short(e, 300), 'provider=' + providerId, 'proto=openai');
+    if (!res.headersSent) json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e))); else try { res.end(); } catch {}
+  }
+}
+
 // ---------- HTTP ----------
 async function handle(req, res) {
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -169,11 +488,11 @@ async function handle(req, res) {
     if (jsonBody) {
       jsonBody.model = upstreamModel;
       upBody = JSON.stringify(jsonBody);
-      log('REQ', req.method, url.pathname + url.search, 'len=' + body.length, 'model=' + reqModel + '->' + upstreamModel, 'stream=' + !!jsonBody.stream, 'tools=' + ((jsonBody.tools && jsonBody.tools.length) || 0), 'max_tokens=' + jsonBody.max_tokens);
+      log('REQ', req.method, url.pathname + url.search, 'len=' + body.length, 'model=' + reqModel + '->' + upstreamModel, 'stream=' + !!jsonBody.stream, 'tools=' + ((jsonBody.tools && jsonBody.tools.length) || 0), 'max_tokens=' + jsonBody.max_tokens, 'effort=' + (effortOf(jsonBody) || '-'), 'thinking=' + (thinkingOf(jsonBody) || '-'));
     } else {
       log('REQ', req.method, url.pathname + url.search, 'len=' + body.length, 'model=(unparsed)->' + upstreamModel);
     }
-    log('ROUTE', 'provider=' + providerId, 'model=' + (reqModel || '?') + '->' + upstreamModel, 'route=' + routeId + (fallback ? ' fallback=default' : ''), 'geo=' + (blocked.length ? 'check[' + blocked.join(',') + ']' : 'skip'));
+    log('ROUTE', 'provider=' + providerId, 'proto=' + provider.protocol, 'model=' + (reqModel || '?') + '->' + upstreamModel, 'route=' + routeId + (fallback ? ' fallback=default' : ''), 'geo=' + (blocked.length ? 'check[' + blocked.join(',') + ']' : 'skip'));
 
     // GEO GUARD runs before key check / upstream call: blocked or unverifiable region never reaches the provider.
     const geo = await geoDecision(cfg, providerId, provider, { reqModel, upstreamModel, routeId, fallback });
@@ -182,6 +501,10 @@ async function handle(req, res) {
       return json(res, geo.status, errBody(geo.type, geo.message));
     }
 
+    // OpenAI-protocol providers (e.g. alfa / self-hosted vLLM): translate Anthropic Messages <-> OpenAI Chat Completions.
+    if (provider.protocol === 'openai') {
+      return handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys: k });
+    }
     const key = k[provider.apiKeyEnv || ''] || '';
     if (!key) {
       log('ERR', 'missing key', 'provider=' + providerId, 'env=' + (provider.apiKeyEnv || '?'));
@@ -203,7 +526,7 @@ async function handle(req, res) {
       res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json', 'cache-control': 'no-cache' });
       if (upstream.body) { for await (const chunk of upstream.body) { res.write(chunk); } }
       res.end();
-      log('DONE', upstream.status);
+      log('DONE', upstream.status, 'provider=' + providerId);
     } catch (e) {
       log('ERR', short(e, 300));
       if (!res.headersSent) json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e))); else try { res.end(); } catch {}

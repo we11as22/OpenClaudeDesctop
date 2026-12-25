@@ -13,28 +13,28 @@
       "labelOverride": "MiniMax M4",
       "maxEffort": "max",
       "supports1m": true,
-      "prefer1m": false
+      "prefer1m": true
     },
     {
       "name": "claude-opus-5",
       "labelOverride": "MiniMax M3.1-Flash",
       "maxEffort": "max",
       "supports1m": true,
-      "prefer1m": false
+      "prefer1m": true
     },
     {
       "name": "claude-haiku-4-5",
       "labelOverride": "MiniMax M3",
       "maxEffort": "max",
       "supports1m": true,
-      "prefer1m": false
+      "prefer1m": true
     },
     {
       "name": "claude-opus-4-8",
       "labelOverride": "DeepSeek-Flash-1214",
       "maxEffort": "max",
       "supports1m": true,
-      "prefer1m": false
+      "prefer1m": true
     }
   ],
   "defaultModelEffort": "max",
