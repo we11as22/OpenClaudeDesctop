@@ -20,12 +20,18 @@ const ALLOW_SPEC = (process.env.GUARD_ALLOW ?? '').trim() || '127.0.0.1,localhos
 const MODE = (process.env.GUARD_MODE ?? '').trim().toLowerCase() || 'allowlist';
 
 // Anthropic + telemetry hosts blocked in allow-with-denylist mode (PLAN §5 deny-list).
+// Only the app's own endpoints are denied: API/auth, claude.ai app backend (downloads/assets/pivot),
+// updates/config, remote MCP proxy and telemetry. Public Anthropic web pages
+// (www.anthropic.com, docs.anthropic.com, code.claude.com, docs/support/platform.claude.com, claude.com)
+// stay reachable so web search, fetch_url and the built-in browser can open them.
 // *.wildcards match the base domain and any subdomain.
 const DEFAULT_DENY = [
-  'anthropic.com', '*.anthropic.com',
+  'api.anthropic.com', 'api-staging.anthropic.com',
+  'console.anthropic.com', 'assets-proxy.anthropic.com',
+  'mcp-proxy.anthropic.com', 'mcp-proxy-staging.anthropic.com',
   'claude.ai', '*.claude.ai',
-  'claude.com', '*.claude.com',
-  'releases.claude.com', 'downloads.claude.ai', 'config.claude.com',
+  'auth.claude.com', 'releases.claude.com', 'config.claude.com',
+  'microsoft365.mcp.claude.com',
   'sentry.io', '*.sentry.io', '*.ingest.sentry.io',
   'datadoghq.com', '*.datadoghq.com', 'datadoghq.eu', '*.datadoghq.eu',
   'statsig.com', '*.statsig.com', 'statsigapi.net', '*.statsigapi.net',

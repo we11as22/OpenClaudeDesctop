@@ -11,14 +11,17 @@ APP_LOG="${APP_LOG:-$BASE/build/m1.log}"
 GUARD_PID_FILE="${GUARD_PID_FILE:-$GUARD_DIR/guard.pid}"
 GUARD_OUT="${GUARD_OUT:-$GUARD_DIR/guard.out}"
 
-# Guard policy. Default: allow general internet, deny only Anthropic + telemetry hosts (built-in
-# browser works for normal sites; GitHub stays reachable; claude.ai / *.claude.com / *.anthropic.com,
-# downloads.claude.ai, releases.claude.com, config.claude.com, Sentry, Datadog, Statsig (incl.
-# featuregates.org), GrowthBook and storage.googleapis.com stay blocked — full list is DEFAULT_DENY
-# in guard.mjs, override with GUARD_DENY="host1,*.host2,..."). Set GUARD_MODE=allowlist to return to
-# the strict allowlist below (everything else denied). Lists: comma-separated host[:port], exact
-# hosts or wildcards like *.wikipedia.org. The guard reuses a running instance (guard.pid), so
-# kill it first when changing the policy.
+# Guard policy. Default: allow general internet, deny only the app's own Anthropic endpoints and
+# telemetry (built-in browser/search work for normal sites and for public Anthropic pages such as
+# docs.anthropic.com, www.anthropic.com, code.claude.com, support/docs/platform.claude.com; GitHub
+# stays reachable). Blocked: api.anthropic.com, api-staging.anthropic.com, console.anthropic.com,
+# claude.ai / *.claude.ai (downloads, assets, pivot), auth/releases/config.claude.com, remote MCP
+# proxy hosts, Sentry, Datadog, Statsig (incl. featuregates.org), GrowthBook and
+# storage.googleapis.com — full list is DEFAULT_DENY in guard.mjs, override with
+# GUARD_DENY="host1,*.host2,...". Set GUARD_MODE=allowlist to return to the strict allowlist below
+# (everything else denied). Lists: comma-separated host[:port], exact hosts or wildcards like
+# *.wikipedia.org. The guard reuses a running instance (guard.pid), so kill it first when changing
+# the policy.
 export GUARD_MODE="${GUARD_MODE:-allow-with-denylist}"
 export GUARD_ALLOW="${GUARD_ALLOW:-127.0.0.1,localhost,github.com,api.github.com,*.githubusercontent.com,codeload.github.com,example.com,www.example.com}"
 
