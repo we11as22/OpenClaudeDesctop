@@ -193,12 +193,15 @@ The CLI checksums must match the files downloaded in Step 3.
 **Apply the bundle patches** (idempotent; required for the Dictate button and the built-in browser/preview):
 
 ```bash
-node build/tools/patch-asar.mjs            # patches build/asar-src-app/.vite/build/index.chunk-hq0lnea9.js
+node build/tools/patch-asar.mjs            # patches .../index.chunk-hq0lnea9.js and .../managedConfigSchemas.js
 ```
 
-`patch-asar.mjs` applies 5 anchored string patches (listed in §5). It prints `applied` /
-`already applied` per patch, or exits 1 if the chunk does not match (wrong app version — do not
-skip silently: without them Dictate is hidden and preview site checks fail closed).
+`patch-asar.mjs` applies 6 anchored string patches (listed in §5). It prints `applied` /
+`already applied` per patch, or exits 1 if a chunk does not match (wrong app version — do not
+skip silently: without them Dictate is hidden, preview site checks fail closed, and non-Anthropic
+gateway model ids such as `grok-4.7` are dropped from `inferenceModels`). After patching, delete
+`build/asar-src-app/compile-cache/managedConfigSchemas.js.arm64.jsc` (or the whole `compile-cache/`
+folder) before repacking so the stale V8 bytecode cache cannot shadow the patched JS.
 
 **Repack `app.asar`**:
 
@@ -323,6 +326,9 @@ Re-run `assemble.sh` after rebuilding the dictation helper, changing the managed
 routes it on the base id (see `resolveRoute` in `gateway/server.mjs`). `inferenceModels` entries
 accept `{name, labelOverride, supports1m, prefer1m, anthropicFamilyTier, isFamilyDefault, behavesAs,
 maxEffort (low|medium|high|xhigh|max), minDesktopVersion}` (up to 200); see `PLAN.md` §3.
+Stock Desktop drops entries whose name looks like a non-Anthropic vendor; apply the
+`gateway-model-names` patch so real ids such as `grok-4.7` survive (without it use a `claude-*`
+name and a `labelOverride`).
 
 `scripts/verify.sh` checks that `managed.json` and `managed.plist` are semantically equal and that
 the template keeps the placeholder key. Keep `managed.json` as the source of truth and regenerate:
@@ -333,8 +339,8 @@ python3 -c "import json,plistlib; plistlib.dump(json.load(open('build/config/man
 
 ## 5. Code patches summary
 
-Only two things differ from the original app: our own entry script and 5 anchored string patches
-in one minified chunk. Everything else is stock 19.56994.1.
+Only two things differ from the original app: our own entry script and 6 anchored string patches
+in two minified chunks (`index.chunk-hq0lnea9.js`, `managedConfigSchemas.js`). Everything else is stock 19.56994.1.
 
 ### `build/asar-src/bootstrap.js` (tracked overlay; `package.json` sets `"main": "bootstrap.js"`)
 
@@ -354,7 +360,7 @@ in one minified chunk. Everything else is stock 19.56994.1.
   `CLAUDE_LOCAL_DICTATION_AUTOCLICK=1`, `CLAUDE_LOCAL_DICTATION_WS_TEST=1`.
 - Finally `require('./.vite/build/launcher.js')` — the original entry point.
 
-### Bundle patches — `build/tools/patch-asar.mjs` → `build/asar-src-app/.vite/build/index.chunk-hq0lnea9.js`
+### Bundle patches — `build/tools/patch-asar.mjs` → `build/asar-src-app/.vite/build/index.chunk-hq0lnea9.js` + `managedConfigSchemas.js`
 
 | Patch id | Where (minified symbol) | Change | Why |
 |---|---|---|---|
@@ -363,9 +369,12 @@ in one minified chunk. Everything else is stock 19.56994.1.
 | `cu-gate-chicago` | `function QNr()` inside the Chicago (Cowork/computer-use) GrowthBook gate `mk()` | `return!1` → `return!0` | opens the gate without Anthropic feature-flag answers |
 | `site-check-PRi` | `async function PRi(...)` — PreviewBlocklist per-site classification | early `return{category:"category0",org_policy:null};` | fails open instead of asking Anthropic for a signed classification (needs an OAuth token otherwise) |
 | `site-check-IRi` | `async function IRi(...)` — PreviewBlocklist site-list check | early `return{category:"category0"};` | built-in browser/preview is not blocked when claude.ai is unreachable |
+| `gateway-model-names` | `Yx()` in `managedConfigSchemas.js` (managed `inferenceModels` validator) | returns `{ok:true}` for the `gateway` provider | keeps real model ids such as `grok-4.7`/`qwen4-35b-a3b` in the picker instead of dropping non-Anthropic names |
 
 The script is idempotent (re-runs are no-ops), fails loudly if a snippet is missing, and reproduces
-the reference working bundle byte-for-byte from the stock chunk.
+the reference working bundle byte-for-byte from the stock chunk. After patching, delete
+`build/asar-src-app/compile-cache/managedConfigSchemas.js.arm64.jsc` (or the whole
+`compile-cache/` folder) before packing — the V8 bytecode cache can otherwise shadow the patched JS.
 
 ## 6. Gateway (local Anthropic-compatible router)
 
@@ -378,8 +387,19 @@ node gateway/server.mjs                           # listens on 127.0.0.1:8080
 - `gateway/keys.env` maps env names to secrets (`apiKeyEnv` in `providers.json`); real process env
   overrides it. Never commit it.
 - `gateway/providers.json`: `defaultRoute`, `providers.<id>` (`baseUrl`, `apiKeyEnv`,
-  `blockedCountries`), `routes.<model-id>` → `{provider, upstreamModel}`. Routes match
+  `blockedCountries`, optional `protocol:"openai"` and vLLM-only `chatTemplateKwargs:true`),
+  `routes.<model-id>` → `{provider, upstreamModel, efforts, contexts}`. Routes match
   `inferenceModels[].name`. Hot-reloads on mtime change (a bad config keeps the last good one).
+- OpenAI-protocol providers (`protocol:"openai"`) translate Anthropic Messages ↔ OpenAI Chat
+  Completions; `chat_template_kwargs.enable_thinking` is sent only when the provider sets
+  `chatTemplateKwargs: true` (vLLM/Qwen templates need it; xAI/Grok rejects unknown fields).
+  Reasoning goes out as `reasoning_effort` clamped to the route's `efforts`. Example Grok 4.7:
+  `providers.grok = {baseUrl:"https://api.grok.com/v1", protocol:"openai", apiKeyEnv:"XAI_API_KEY",
+  blockedCountries:[RU,BY,IR,KP,SY,CU]}`, route `grok-4.7` → `grok-4.7` with efforts
+  low/medium/high/xhigh and contexts `[500000]`, `XAI_API_KEY` in `keys.env` (console.x.ai; a Grok
+  Build `crsr_…` key is not model inference). Custom window: put `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
+  (e.g. `500000`) in `~/.claude/settings.json` `env` — it applies to unrecognized model ids only and
+  is ignored for known Claude ids (unless `DISABLE_COMPACT`), so 1M routes keep 1M.
 - Endpoints: `POST /v1/messages` (JSON or SSE pass-through; only `model` is rewritten; forwards
   `anthropic-beta`/`anthropic-version`; inbound auth is not validated) and `GET /v1/models`.
 - Geo guard: for providers with `blockedCountries`, the exit country is resolved via
@@ -504,7 +524,7 @@ Build:
       `ion-dist.asar`, `managed.plist`, `asr/`, `smol-bin.arm64.img`.
 - [ ] `codesign --verify --deep --strict build/app/Claude.app` succeeds;
       `plutil -lint build/app/Claude.app/Contents/Resources/managed.plist` is OK.
-- [ ] `node build/tools/patch-asar.mjs` reports all 5 patches `already applied` on the built tree.
+- [ ] `node build/tools/patch-asar.mjs` reports all 6 patches `already applied` on the built tree.
 
 Runtime:
 

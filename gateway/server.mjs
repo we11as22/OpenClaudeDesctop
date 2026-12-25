@@ -194,7 +194,7 @@ function blockToOpenAIParts(blocks) {
   return parts;
 }
 
-function anthropicToOpenAI(body, upstreamModel, allowedEfforts) {
+function anthropicToOpenAI(body, upstreamModel, allowedEfforts, opts = {}) {
   const messages = [];
   // system prompt (string or array of text blocks)
   if (typeof body.system === 'string') { if (body.system) messages.push({ role: 'system', content: body.system }); }
@@ -280,7 +280,9 @@ function anthropicToOpenAI(body, upstreamModel, allowedEfforts) {
   // so e.g. efforts ["low","high"] clamps medium/high/xhigh/max to high and keeps low as low.
   const effortLevel = offered ? clampEffort(effort, allowedEfforts) : undefined;
   const thinkingOn = !!(think && (think.type === 'enabled' || think.type === 'adaptive')) || offered;
-  out.chat_template_kwargs = { enable_thinking: thinkingOn };
+  // chat_template_kwargs is a vLLM extension (Qwen template); OpenAI-compatible vendors such as Grok
+  // reject unknown request fields, so send it only for providers that opt in (providers.json chatTemplateKwargs: true).
+  if (opts.chatTemplateKwargs) out.chat_template_kwargs = { enable_thinking: thinkingOn };
   if (thinkingOn && effortLevel) out.reasoning_effort = effortLevel;
   const stream = !!body.stream;
   out.stream = stream;
@@ -336,7 +338,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
   if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=openai'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
   // API key is optional for OpenAI-protocol providers: alfa (self-hosted vLLM) needs no auth at all.
   const key = provider.apiKeyEnv ? (keys[provider.apiKeyEnv] || '') : '';
-  const oaReq = anthropicToOpenAI(jsonBody, upstreamModel, routeEfforts);
+  const oaReq = anthropicToOpenAI(jsonBody, upstreamModel, routeEfforts, { chatTemplateKwargs: provider.chatTemplateKwargs === true });
   const stream = !!oaReq.stream;
   const headers = { 'content-type': 'application/json', accept: stream ? 'text/event-stream' : 'application/json' };
   if (key) headers.authorization = 'Bearer ' + key;

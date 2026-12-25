@@ -24,7 +24,22 @@
       "baseUrl": "http://YOUR_GPU_SERVER:30003/v1",
       "protocol": "openai",
       "apiKeyEnv": "ALFA_API_KEY",
-      "blockedCountries": []
+      "blockedCountries": [],
+      "chatTemplateKwargs": true
+    },
+    "grok": {
+      "displayName": "Grok (xAI)",
+      "baseUrl": "https://api.grok.com/v1",
+      "protocol": "openai",
+      "apiKeyEnv": "XAI_API_KEY",
+      "blockedCountries": [
+        "RU",
+        "BY",
+        "IR",
+        "KP",
+        "SY",
+        "CU"
+      ]
     }
   },
   "routes": {
@@ -69,6 +84,34 @@
         262144,
         524288,
         1048576
+      ]
+    },
+    "claude-opus-4-8": {
+      "provider": "minimax",
+      "upstreamModel": "DeepSeek-Flash",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ]
+    },
+    "grok-4.7": {
+      "provider": "grok",
+      "upstreamModel": "grok-4.7",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "contexts": [
+        500000
       ]
     }
   }
