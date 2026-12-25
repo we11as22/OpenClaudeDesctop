@@ -1,0 +1,72 @@
+{
+  "deploymentMode": "3p",
+  "desktopHome": "standard",
+  "isClaudeCodeForDesktopEnabled": true,
+  "inferenceProvider": "gateway",
+  "inferenceGatewayBaseUrl": "http://127.0.0.1:8080",
+  "inferenceCredentialKind": "static",
+  "inferenceGatewayApiKey": "YOUR_LOCAL_GATEWAY_KEY",
+  "inferenceGatewayAuthScheme": "bearer",
+  "inferenceModels": [
+    {
+      "name": "claude-sonnet-5",
+      "labelOverride": "MiniMax M4",
+      "maxEffort": "max",
+      "supports1m": true,
+      "prefer1m": false
+    },
+    {
+      "name": "claude-opus-5",
+      "labelOverride": "MiniMax M3.1-Flash",
+      "maxEffort": "max",
+      "supports1m": true,
+      "prefer1m": false
+    },
+    {
+      "name": "claude-haiku-4-5",
+      "labelOverride": "MiniMax M3",
+      "maxEffort": "max",
+      "supports1m": true,
+      "prefer1m": false
+    },
+    {
+      "name": "claude-opus-4-8",
+      "labelOverride": "DeepSeek-Flash-1214",
+      "maxEffort": "max",
+      "supports1m": true,
+      "prefer1m": false
+    }
+  ],
+  "defaultModelEffort": "max",
+  "modelDiscoveryEnabled": false,
+  "modelCatalogEnabled": false,
+  "inferenceCredentialHelperSilentRefreshEnabled": false,
+  "promptSuggestionEnabled": false,
+  "autoModeEnabled": false,
+  "skipWebFetchPreflight": true,
+  "disableAutoUpdates": true,
+  "bootstrapEnabled": false,
+  "disableNonessentialTelemetry": true,
+  "disableEssentialTelemetry": true,
+  "disableNonessentialServices": true,
+  "dictationEnabled": true,
+  "builtinBrowserEnabled": true,
+  "builtinBrowserDefaultDomainPolicy": "allow",
+  "allowedPluginMarketplaces": [
+    {
+      "source": "github",
+      "repo": "anthropics/claude-plugins-official"
+    }
+  ],
+  "userPluginMarketplacesEnabled": true,
+  "managedMcpServers": [
+    {
+      "name": "localsearch",
+      "transport": "stdio",
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/OpenClaudeDesctop/search/search-mcp.mjs"
+      ]
+    }
+  ]
+}

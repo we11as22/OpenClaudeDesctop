@@ -1,0 +1,40 @@
+# Secrets — never commit real keys
+keys.env
+*.env
+!.env.example
+
+# Logs / pid / outputs
+*.log
+*.out
+*.pid
+
+# Local scratch / test audio / built ASR binaries (proprietary DMG parts)
+asr/test-speech.wav
+asr/SpeechHelper.app/
+asr/speech-helper
+asr/disclaim-spawn
+
+# Downloaded / extracted upstream sources (huge; contains Anthropic proprietary code)
+sources/
+
+# Build artifacts: ignore everything under build/ except the tracked scripts + config overlay
+build/*
+!build/assemble.sh
+!build/entitlements.plist
+!build/config/
+!build/tools/
+!build/asar-src/
+build/config/*
+!build/config/managed.json
+!build/config/managed.plist
+build/tools/*
+!build/tools/pack.mjs
+!build/tools/package.json
+!build/tools/package-lock.json
+build/asar-src/*
+!build/asar-src/bootstrap.js
+!build/asar-src/package.json
+
+# Dependencies / OS noise
+node_modules/
+.DS_Store

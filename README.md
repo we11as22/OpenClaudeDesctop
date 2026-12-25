@@ -1,0 +1,392 @@
+# OpenClaudeDesctop
+
+A public, **agent-followable setup recipe** for a local, third-party-inference (3p) repack of **Claude Desktop 19.56994.1** (macOS arm64 / Apple Silicon) on top of stock **Electron 45.8.2**, wired to your own Anthropic-compatible gateway.
+
+This repository contains **only our own glue code, configuration templates and instructions**. Anthropic's application code and binaries are **not** included and must never be committed — see [Legal notice](#legal-notice).
+
+> Coding agents: start with [AGENTS.md](AGENTS.md) — it turns this README into an ordered runbook with checkpoints, verification and pitfalls.
+
+## Contents
+
+- [Legal notice](#legal-notice)
+- [What you get](#what-you-get)
+- [Repository layout](#repository-layout)
+- [Requirements](#requirements)
+- [1. Downloads (not in this repo)](#1-downloads-not-in-this-repo)
+- [2. Build the repacked app](#2-build-the-repacked-app)
+- [3. Local gateway](#3-local-gateway)
+- [4. Run the app behind the network guard](#4-run-the-app-behind-the-network-guard)
+- [5. Web search MCP](#5-web-search-mcp)
+- [6. Managed config reference](#6-managed-config-reference)
+- [7. Feature notes](#7-feature-notes-dictation-terminal-computer-use-browser-cowork)
+- [8. Verification checklist](#8-verification-checklist)
+- [9. Troubleshooting](#9-troubleshooting)
+- [10. Secrets and repository hygiene](#10-secrets-and-repository-hygiene)
+- [Reference links](#reference-links)
+
+## Legal notice
+
+- **Not affiliated with, endorsed by, or supported by Anthropic.**
+- **License:** [`MIT + NO CLAUDE License (MITNC-1.0)`](LICENSE) — a modified MIT license with a no-Anthropic exclusion (Anthropic, PBC, its affiliates and Claude-branded crawlers/training/evaluation pipelines receive no rights). It is **not an OSI-approved** open-source license; see [LICENSE](LICENSE).
+- **What is in this repo:** our own scripts (repack, launch, managed config), a local Anthropic-compatible gateway, a network guard, a local web-search MCP server, a local on-device dictation helper, and documentation.
+- **What is NOT in this repo, on purpose:** the Claude Desktop DMG, `app.asar`, `ion-dist.asar`, the extracted Anthropic JavaScript/WebView snapshot, Anthropic `Helpers`, native addons (`*.node`, `spawn-helper`, `github-mcp-server`, MSAL libraries), `smol-bin.arm64.img`, the Claude Code CLI binary (`claude.zst`), the Cowork VM bundle (`rootfs.img.zst`, `vmlinuz.zst`, `initrd*.zst`), and the Electron distribution zip.
+- You download those **yourself** from Anthropic's and Electron's distribution points (see [Downloads](#1-downloads-not-in-this-repo)). They stay local under the gitignored `sources/` and `build/` directories.
+- **Uploading Anthropic's proprietary code or binaries (app.asar, ion-dist.asar, the extracted snapshot, DMG contents, CLI or VM images) to GitHub is copyright infringement and is routinely taken down via DMCA.** Keep them out of git. `.gitignore` enforces this, and `scripts/verify.sh` fails if any such file becomes tracked.
+- For **private, local use only**, with a legitimately obtained copy of Claude Desktop. You are responsible for complying with Anthropic's terms of service and applicable law. Provided "as is", without warranty of any kind.
+
+## What you get
+
+- **Repacked app**: stock Electron 45.8.2 renamed to `Claude.app`, stock Electron `Info.plist` merged with the original's usage strings, a fresh `app.asar` built from the extracted original app plus our `bootstrap.js` (main entry), the original native binaries, the original `ion-dist.asar` for the webview, ad-hoc signed with reduced entitlements.
+- **3p mode without an Anthropic account**: a managed plist (`deploymentMode: "3p"`) points the app at a local Anthropic-compatible gateway (`http://127.0.0.1:8080`); bootstrap disables telemetry/update env switches and enables the local dictation server.
+- **Local gateway** (`gateway/server.mjs`): `POST /v1/messages` passthrough with model routing from `providers.json` (MiniMax by default; any Anthropic-compatible provider can be added), SSE streaming passthrough, optional per-provider geo guard, hot reload of `providers.json`.
+- **Network guard** (`guard/guard.mjs` + `run.sh`): local HTTP(S) proxy that launches the app behind it and denies Anthropic/telemetry hosts.
+- **Local dictation** (`asr/`): macOS on-device speech recognition helper (SFSpeechRecognizer) speaking the `claude.dictation.v1` WebSocket protocol on loopback.
+- **Local web search** (`search/`): stdio MCP server with `web_search` (Keenable) and `fetch_url`, plus an optional HTTP shim.
+- **`PLAN.md`** (Russian): design notes and research — architecture, managed config keys, network audit, download URLs/hashes, milestones.
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `README.md` | This runbook |
+| `AGENTS.md` | Agent onboarding: ordered runbook, verification checklist, pitfalls |
+| `PLAN.md` | Design notes / research log (Russian) |
+| `LICENSE` | `MIT + NO CLAUDE License (MITNC-1.0)` — modified MIT with a no-Anthropic exclusion (not OSI-approved) |
+| `DOWNLOADS.sha256` | Checksums for the files you place under `sources/` |
+| `scripts/apply-config.sh` | Renders `build/config/managed.local.{json,plist}` from the tracked templates |
+| `scripts/verify.sh` | Static hygiene checks (no secrets, no tracked artifacts, syntax/lint) |
+| `gateway/` | `server.mjs`, `providers.json`, `keys.env.example` |
+| `guard/` | `guard.mjs`, `run.sh`, `README.md` |
+| `search/` | `search-mcp.mjs`, `search.mjs`, `README.md` |
+| `asr/` | `speech-helper.swift`, `dictation-server.cjs`, `helper-Info.plist`, `disclaim-spawn.c`, `mock-helper.cjs`, `test-client.cjs` |
+| `build/assemble.sh` | Builds `build/app/Claude.app` from Electron + `app.asar` + DMG parts |
+| `build/entitlements.plist` | Entitlements used for ad-hoc signing (Team-ID keys removed) |
+| `build/tools/` | `pack.mjs` (`@electron/asar` plug for `bootstrap.js`), `patch-asar.mjs` (5 idempotent bundle patches), `package.json`, lockfile |
+| `build/asar-src/` | Our overlay for the extracted app: `bootstrap.js`, `package.json` (`main: bootstrap.js`) |
+| `build/config/` | Managed 3p config templates: `managed.json`, `managed.plist` (placeholders only) |
+
+## Requirements
+
+- Apple Silicon Mac (arm64), macOS 26 recommended (macOS 26+ for the dictation helper; Apple Virtualization only if you want Cowork).
+- Xcode Command Line Tools: `swiftc`, `clang`, `codesign`, `ditto`, `python3`, `plutil` (`xcode-select --install`).
+- Node.js >= 22 with `npm`/`npx`.
+- ~20 GB free disk (downloads + build tree).
+- A legitimately obtained copy of **Claude Desktop 19.56994.1** (arm64), e.g. `~/Downloads/Claude.dmg`.
+
+## 1. Downloads (not in this repo)
+
+Everything below is **gitignored** and stays local. Sizes are bytes.
+
+| Component | Goes to | Source | Size | SHA-256 |
+|---|---|---|---|---|
+| Claude Desktop 19.56994.1 DMG (arm64) | mount DMG, copy parts into `sources/dmg/` | Anthropic's official Claude Desktop download (`claude.ai/download`); not mirrored here | — | — |
+| Electron 45.8.2 darwin-arm64 | `sources/electron/electron-v45.8.2-darwin-arm64.zip` | `https://github.com/electron/electron/releases/download/v45.8.2/electron-v45.8.2-darwin-arm64.zip` | 121176633 | `4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e` |
+| Claude Code CLI 2.1.355 darwin-arm64 | `sources/claude-code/2.1.355/darwin-arm64/claude.zst` | `https://downloads.claude.ai/claude-code-releases/2.1.355/darwin-arm64/claude.zst` | 120472894 | `ab57703c66f6da53767aba34309ba69dea142dcc1a39bd4845878ec6db94b026` |
+| Claude Code CLI 2.1.355 linux-arm64 | `sources/claude-code/2.1.355/linux-arm64/claude.zst` | `https://downloads.claude.ai/claude-code-releases/2.1.355/linux-arm64/claude.zst` | 129610919 | `95a32606169178802aeb6196df14ba3b79dab9ce77c7d10e7ca36f8dbe2ee869` |
+| Cowork VM hash (current) | — | `https://downloads.claude.ai/releases/darwin/universal/19.56994.1/vm_hash` | — | → `9430e0e7c16654c4944a5c333c49c2909fb8fc00` |
+| VM `rootfs.img.zst` | `sources/vm-bundle/9430e0e7c16654c4944a5c333c49c2909fb8fc00/rootfs.img.zst` | `https://downloads.claude.ai/vms/linux/arm64/9430e0e7c16654c4944a5c333c49c2909fb8fc00/rootfs.img.zst` | 1348529751 | `f231155a3db59df8de3b0861155b8c0fcd5f29efe6c358366308d4fe3e0e5e33` |
+| VM `vmlinuz.zst` | `…/vm-bundle/9430…fc00/vmlinuz.zst` | `…/vms/linux/arm64/9430e0e7c16654c4944a5c333c49c2909fb8fc00/vmlinuz.zst` | 15111617 | `5bf441707ed65e92711f0b920e43d696a83c3ef894fdb759d26777f99bf09a39` |
+| VM `initrd.zst` | `…/vm-bundle/9430…fc00/initrd.zst` | `…/vms/linux/arm64/9430e0e7c16654c4944a5c333c49c2909fb8fc00/initrd.zst` | 27979216 | `229c613943c6aa82e6e3f50489b873f07558b8a1b8929fce458e7641344c3e23` |
+| VM `initrd-micro.zst` | `…/vm-bundle/9430…fc00/initrd-micro.zst` | `…/vms/linux/arm64/9430e0e7c16654c4944a5c333c49c2909fb8fc00/initrd-micro.zst` | 2092102 | `c080dbed346dbddea923c2dadaa8f0ba9c12558401108045cae0ebf9b512cafa` |
+| `claude-ssh.zst` (optional, SSH sessions) | `sources/claude-ssh/b1ed95ffed62b0c8bc4407649cafdd5df48a5df8/darwin-arm64/claude-ssh.zst` | `https://downloads.claude.ai/claude-ssh-releases/b1ed95ffed62b0c8bc4407649cafdd5df48a5df8/darwin-arm64/claude-ssh.zst` | 3177781 | `e3004b3f6eb684c7a592bea252f2c3186df5bc523e818d1cc95b2c0ec8819cb2` |
+| `smol-bin.arm64.img` (~31 MB) | inside the DMG app: `Claude.app/Contents/Resources/smol-bin.arm64.img` | **from the DMG** — `assemble.sh` copies it from `/Applications/Claude.app/...` or `SMOL_SRC=<path>` | — | — |
+| `app.asar.unpacked` (9 native binaries) | **from the DMG**: `Claude.app/Contents/Resources/app.asar.unpacked` | — | — |
+| `Helpers/` (app-cu-helper, chrome-native-host, …) | **from the DMG**: `Claude.app/Contents/Helpers` | — | — |
+| `app.asar`, `ion-dist.asar`, `Info.plist`, entitlements | **from the DMG**: `Claude.app/Contents/...` | — | — |
+
+The 9 unpacked binaries are: `node_modules/@ant/claude-native/claude-native-binding.node`, `node_modules/@ant/claude-swift/build/Release/{computer_use,swift_addon,usernet}.node`, `node_modules/node-pty/build/Release/{pty.node,spawn-helper}`, `resources/github-mcp/github-mcp-server`, `resources/office365-mcp/{libmsalruntime_arm64.dylib,msal-node-runtime.node}`.
+
+All hashes are also in `DOWNLOADS.sha256` (paths relative to `sources/`). `claude-ssh` is optional; the offline installer on `claude.ai` is not needed.
+
+```bash
+# 1.1 Pieces from the official Claude Desktop 19.56994.1 DMG (macOS arm64)
+hdiutil attach ~/Downloads/Claude.dmg
+APP=/Volumes/Claude/Claude.app            # adjust to the mounted volume/app name
+mkdir -p sources/dmg/entitlements
+cp "$APP/Contents/Info.plist"                      sources/dmg/Info.plist
+cp "$APP/Contents/Resources/app.asar"              sources/dmg/app.asar.orig
+cp "$APP/Contents/Resources/ion-dist.asar"         sources/dmg/ion-dist.asar.orig
+cp -R "$APP/Contents/Resources/app.asar.unpacked"  sources/dmg/app.asar.unpacked
+cp -R "$APP/Contents/Helpers"                      sources/dmg/Helpers
+codesign -d --entitlements :- "$APP" > sources/dmg/entitlements/Claude.entitlements.plist
+# keep a copy of smol-bin for assemble.sh if the original app is not in /Applications:
+# cp "$APP/Contents/Resources/smol-bin.arm64.img" ~/Downloads/
+hdiutil detach /Volumes/Claude
+
+# 1.2 Electron 45.8.2 and unpack it into build/electron-extracted
+mkdir -p sources/electron build/electron-extracted
+curl -L -o sources/electron/electron-v45.8.2-darwin-arm64.zip \
+  https://github.com/electron/electron/releases/download/v45.8.2/electron-v45.8.2-darwin-arm64.zip
+ditto -x -k sources/electron/electron-v45.8.2-darwin-arm64.zip build/electron-extracted
+
+# 1.3 Claude Code CLI (embedded Code harness pins 2.1.355)
+mkdir -p sources/claude-code/2.1.355/darwin-arm64 sources/claude-code/2.1.355/linux-arm64
+curl -L -o sources/claude-code/2.1.355/darwin-arm64/claude.zst \
+  https://downloads.claude.ai/claude-code-releases/2.1.355/darwin-arm64/claude.zst
+curl -L -o sources/claude-code/2.1.355/linux-arm64/claude.zst \
+  https://downloads.claude.ai/claude-code-releases/2.1.355/linux-arm64/claude.zst
+
+# 1.4 Cowork VM bundle (optional for the Code MVP; needed for Claude-tab tasks/VM)
+VM=9430e0e7c16654c4944a5c333c49c2909fb8fc00
+mkdir -p "sources/vm-bundle/$VM"
+for f in rootfs.img.zst vmlinuz.zst initrd.zst initrd-micro.zst; do
+  curl -L -o "sources/vm-bundle/$VM/$f" "https://downloads.claude.ai/vms/linux/arm64/$VM/$f"
+done
+
+# 1.5 Verify checksums
+(cd sources && shasum -a 256 -c ../DOWNLOADS.sha256)
+```
+
+Some `downloads.claude.ai` URLs may be unreachable from certain regions; fetch them from a network where they are available. These are one-time downloads — at runtime the guard blocks Anthropic hosts (use the preseed paths below if you want Code/Cowork offline).
+
+## 2. Build the repacked app
+
+### 2.1 Extract the original app and overlay our files
+
+```bash
+npm --prefix build/tools install                 # installs @electron/asar (pinned in build/tools)
+rm -rf build/asar-src-app && mkdir -p build/asar-src-app
+build/tools/node_modules/.bin/asar extract sources/dmg/app.asar.orig build/asar-src-app
+# overlay: our bootstrap.js + package.json with "main": "bootstrap.js"
+cp build/asar-src/bootstrap.js build/asar-src/package.json build/asar-src-app/
+# the 9 native binaries live outside app.asar in the original — copy them in (same relative paths)
+cp -R sources/dmg/app.asar.unpacked/. build/asar-src-app/
+# apply the 5 anchored bundle patches (local dictation CSP/gate, site-check fail-open)
+node build/tools/patch-asar.mjs
+```
+
+The tracked `build/asar-src/` holds **only** the overlay (`bootstrap.js`, `package.json`); the extracted tree stays in gitignored `build/asar-src-app/`. `build/asar-src/bootstrap.js` does:
+
+- isolates the profile (`CLAUDE_LOCAL_USERDATA`, default `~/Library/Application Support/ClaudeLocal`) and sets `CLAUDE_E2E_MANAGED_PLIST` to `Resources/managed.plist` (dev hook enabled via `isDeveloperApprovedE2eTestHooksEnabled`);
+- sets harness kill switches (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_AUTOUPDATER`, `DISABLE_GROWTHBOOK`);
+- starts the local dictation WebSocket server (`asr/` from `Resources/asr`, override `CLAUDE_LOCAL_ASR_DIR`) and redirects the dictation credential IPC to it;
+- finally `require('./.vite/build/launcher.js')` — the original entry point.
+
+`build/tools/patch-asar.mjs` then applies 5 idempotent string patches to `build/asar-src-app/.vite/build/index.chunk-hq0lnea9.js` (anchored to 19.56994.1; the script exits 1 if a snippet is missing and is a no-op on re-runs):
+
+- `csp-connect-src-asr` — adds `ws://127.0.0.1:<CLAUDE_LOCAL_ASR_PORT or 18099>` to the renderer CSP `connect-src`;
+- `dictation-available-3p` — `dictationAvailable` is true when the managed config sets `dictationEnabled: true` (stock checks for an Anthropic stream credential);
+- `cu-gate-chicago` — `QNr()` returns true (Chicago / computer-use GrowthBook gate);
+- `site-check-PRi` / `site-check-IRi` — PreviewBlocklist site checks return `category0` (fail open) instead of requiring an Anthropic OAuth token.
+
+### 2.2 Repack `app.asar`
+
+```bash
+ASAR_SRC="$PWD/build/asar-src-app" node build/tools/pack.mjs   # -> build/app.asar + build/app.asar.unpacked
+```
+
+`pack.mjs` unpacks `{**/*.node, **/*.dylib, **/spawn-helper, **/github-mcp-server}` next to the archive (as in the original).
+
+### 2.3 Render the local managed config
+
+The tracked `build/config/managed.json` / `managed.plist` are **templates** with placeholders (`/ABSOLUTE/PATH/TO/OpenClaudeDesctop`, `YOUR_LOCAL_GATEWAY_KEY`, `node`). Render local, gitignored copies (the script fills in the repo root, and optionally your key and node path):
+
+```bash
+bash scripts/apply-config.sh
+# optional: LOCAL_GATEWAY_KEY=... SEARCH_NODE="$(command -v node)" bash scripts/apply-config.sh
+# -> build/config/managed.local.json + build/config/managed.local.plist
+```
+
+`build/assemble.sh` copies `managed.local.plist` into `Claude.app/Contents/Resources/managed.plist` when present, otherwise the template. Edit `build/config/managed.json` (not the `.local` output) to add models/providers; see [Managed config reference](#6-managed-config-reference).
+
+### 2.4 Build the local dictation helper (optional; enabled by default in the template)
+
+macOS TCC reads the usage strings from the *responsible* process's bundle, so the helper is wrapped in `SpeechHelper.app` and launched through `disclaim-spawn`:
+
+```bash
+cd asr
+swiftc -O -framework Speech -framework AVFoundation -o speech-helper speech-helper.swift
+clang -O2 -Wl,-undefined,dynamic_lookup -o disclaim-spawn disclaim-spawn.c
+mkdir -p SpeechHelper.app/Contents/MacOS
+cp helper-Info.plist SpeechHelper.app/Contents/Info.plist
+plutil -insert CFBundleInfoDictionaryVersion -string 6.0 SpeechHelper.app/Contents/Info.plist
+plutil -insert CFBundleVersion -string 1 SpeechHelper.app/Contents/Info.plist
+plutil -insert LSMinimumSystemVersion -string 13.0 SpeechHelper.app/Contents/Info.plist
+cp speech-helper SpeechHelper.app/Contents/MacOS/speech-helper
+codesign --force --sign - --identifier com.anthropic.claudefordesktop.local-asr-helper SpeechHelper.app
+cd ..
+```
+
+(`-Wl,-undefined,dynamic_lookup` is needed because `responsibility_spawnattrs_setdisclaim` is a private libSystem symbol; it resolves at runtime. Built outputs are gitignored.)
+
+### 2.5 Assemble and sign `build/app/Claude.app`
+
+```bash
+bash build/assemble.sh
+```
+
+What it does: copies `Electron.app` → `build/app/Claude.app`, renames the four Helper bundles and their ids to `com.anthropic.claudefordesktop.helper*`, renames the executable to `Claude`; builds `Contents/Info.plist` from `sources/dmg/Info.plist` minus `ElectronAsarIntegrity`/`ElectronTeamID`; rebuilds `build/entitlements.plist` from the original minus Team-ID keys; copies `app.asar`, `app.asar.unpacked`, `ion-dist.asar.orig` (as `ion-dist.asar`), `managed.plist`, `asr/` → `Contents/Resources/asr/`, `sources/dmg/Helpers/`, and `smol-bin.arm64.img`; fixes `spawn-helper` permissions; ad-hoc signs with `--options runtime --entitlements build/entitlements.plist --sign -` and verifies.
+
+Notes:
+- `smol-bin.arm64.img` is required by the Cowork VM (guest `coworkd` exits if it cannot mount it). `assemble.sh` copies it from `/Applications/Claude.app/Contents/Resources/smol-bin.arm64.img`; override with `SMOL_SRC=/path/to/smol-bin.arm64.img`. Without it, the VM times out after 60 s (chat still works).
+- Re-run `assemble.sh` after rebuilding the dictation helper (it copies `asr/` into the bundle).
+- Ad-hoc signed apps may be quarantined: `xattr -dr com.apple.quarantine build/app/Claude.app` if Gatekeeper complains.
+
+## 3. Local gateway
+
+```bash
+cp gateway/keys.env.example gateway/keys.env   # gitignored — put real provider keys here
+# edit gateway/keys.env -> MINIMAX_API_KEY=...
+node gateway/server.mjs                        # listens on 127.0.0.1:8080
+```
+
+**Keys**: `gateway/keys.env` maps provider env names (e.g. `MINIMAX_API_KEY`) to secrets; `providers.json` names the variable via `apiKeyEnv`. Real process environment variables override the file. Never commit `keys.env` — only `keys.env.example` is tracked.
+
+**`gateway/providers.json`**:
+
+```json
+{
+  "geo": { "endpoint": "https://ipinfo.io/json", "cacheTtlSec": 300, "timeoutMs": 4000 },
+  "defaultRoute": "claude-sonnet-5",
+  "providers": {
+    "minimax": {
+      "displayName": "MiniMax",
+      "baseUrl": "https://api.minimax.io/anthropic",
+      "apiKeyEnv": "MINIMAX_API_KEY",
+      "blockedCountries": ["RU", "BY", "IR", "KP", "SY", "CU"]
+    }
+  },
+  "routes": {
+    "claude-sonnet-5": { "provider": "minimax", "upstreamModel": "MiniMax-M4" },
+    "claude-opus-5": { "provider": "minimax", "upstreamModel": "MiniMax-M3.1-Flash" },
+    "claude-haiku-4-5": { "provider": "minimax", "upstreamModel": "MiniMax-M3" },
+    "claude-opus-4-8": { "provider": "minimax", "upstreamModel": "DeepSeek-Flash" }
+  }
+}
+```
+
+- `routes.<id>` is the model `name` the app requests (must match `inferenceModels[].name` in the managed config); `upstreamModel` is sent to the provider; `provider` names an entry in `providers`.
+- The file is hot-reloaded when its mtime changes (errors keep the last good config). Missing file → built-in MiniMax defaults.
+- `blockedCountries` empty/absent → no geo check for that provider.
+- **Endpoints**: `POST /v1/messages` (body and SSE stream passed through; only `model` is rewritten to `upstreamModel`; `anthropic-beta`/`anthropic-version` forwarded) and `GET /v1/models` (routes as models).
+- **Inbound auth**: the gateway does not validate `Authorization`; the managed key only has to be non-empty (placeholder `YOUR_LOCAL_GATEWAY_KEY` is fine). The gateway listens on `127.0.0.1` only.
+- **Geo guard**: for providers with `blockedCountries`, the exit IP country is resolved via `geo.endpoint` before the upstream call; blocked → HTTP 403, geo lookup failure → HTTP 503 (fail-closed). Testing: `GEO_GUARD_MOCK_COUNTRY=DE`, or `GEO_GUARD_DISABLED=1` to bypass.
+- **Env**: `PORT` (8080), `GATEWAY_LOG` (`gateway/gateway.log`), `KEYS_FILE`, `PROVIDERS_FILE`, `MINIMAX_ANTHROPIC_BASE`, `MINIMAX_MODEL` (override MiniMax base/model).
+
+Smoke test: `curl -s http://127.0.0.1:8080/v1/models` → `{"data":[{"id":"claude-sonnet-5",…}]}`.
+
+## 4. Run the app behind the network guard
+
+```bash
+./guard/run.sh [app args...]
+```
+
+`run.sh` starts `guard/guard.mjs` on `127.0.0.1:18888` (reuses `guard/guard.pid` when alive), then execs `build/app/Claude.app/Contents/MacOS/Claude` with `--proxy-server=http://127.0.0.1:18888`, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, `NO_PROXY=127.0.0.1,localhost`, `CLAUDE_LOCAL_USERDATA=build/ud`, `--enable-logging=stderr`; app stderr appends to `build/m1.log`. `APP=` overrides the binary path.
+
+- **Default policy** (`GUARD_MODE=allow-with-denylist`): everything allowed except the built-in deny list — Anthropic (`anthropic.com`, `*.anthropic.com`, `claude.ai`, `*.claude.ai`, `claude.com`, `*.claude.com`, `releases.claude.com`, `downloads.claude.ai`, `config.claude.com`), telemetry (`sentry.io`, `datadoghq.com`, `datadoghq.eu`, `statsig.com`, `statsigapi.net`, `featuregates.org`, `featureassets.org`, `growthbook.io` and subdomains) and `storage.googleapis.com`. Override with `GUARD_DENY="host,*.wildcard,host:port"`.
+- **Strict mode**: `GUARD_MODE=allowlist GUARD_ALLOW="127.0.0.1,localhost,..." ./guard/run.sh` denies everything not listed.
+- Blocked requests get HTTP 403 (CONNECT: 403 then close) and a line in `guard/guard.log`: `<ISO time> <method> <host:port> allowed|denied`. Guard stdout/stderr → `guard/guard.out`.
+- Loopback (gateway, search, dictation) is never proxied (`NO_PROXY`). Stop the guard with `kill "$(cat guard/guard.pid)"`; restart it after changing the policy (a live guard is reused).
+- The profile (`build/ud`) is isolated from a real `~/Library/Application Support/Claude`.
+
+See [guard/README.md](guard/README.md) for the full policy description.
+
+## 5. Web search MCP
+
+`search/search-mcp.mjs` is a stdio MCP server exposing `web_search` (Keenable, keyless public endpoint; set `KEENABLE_API_KEY` in the environment for the keyed endpoint) and `fetch_url` (http/https → readable text, HTML stripped, ~20k chars). It is wired through the managed config's `managedMcpServers`; render with `scripts/apply-config.sh` so the script path and `node` command are concrete:
+
+```json
+{ "name": "localsearch", "transport": "stdio", "command": "node", "args": ["<REPO>/search/search-mcp.mjs"] }
+```
+
+Optional HTTP shim: `node search/search.mjs` listens on `http://127.0.0.1:8099` (`POST /search {"q":"..."}` → `{results:[{title,url,text,snippet}]}`); point the MCP server at it with `SEARCH_SHIM_URL=http://127.0.0.1:8099/search`, or replace the MCP entry with `{ "server": "websearch", "provider": "custom", "customUrl": "http://127.0.0.1:8099/search" }` (see [search/README.md](search/README.md)).
+
+Quick test: `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' | node search/search-mcp.mjs` → JSON-RPC response with `serverInfo.name = localsearch`.
+
+## 6. Managed config reference
+
+`build/config/managed.json` → rendered to `managed.local.plist` → copied to `Claude.app/Contents/Resources/managed.plist` (bootstrap sets `CLAUDE_E2E_MANAGED_PLIST`). Use `python3`/`plutil -lint` to validate; keep `managed.json` and the `.plist` template in sync (`scripts/verify.sh` checks semantic equality).
+
+| Key | Template value | Purpose |
+|---|---|---|
+| `deploymentMode` | `"3p"` | third-party inference mode |
+| `desktopHome` | `"standard"` | Claude tab + Code (`"off"` = Code only) |
+| `isClaudeCodeForDesktopEnabled` | `true` | keep the Code tab |
+| `inferenceProvider` | `"gateway"` | use the local gateway |
+| `inferenceGatewayBaseUrl` | `http://127.0.0.1:8080` | gateway address |
+| `inferenceCredentialKind` / `inferenceGatewayAuthScheme` | `static` / `bearer` | static bearer credential |
+| `inferenceGatewayApiKey` | `YOUR_LOCAL_GATEWAY_KEY` | placeholder — not validated by the gateway; never put a real provider key here (it lives in `app.asar`/plist) |
+| `inferenceModels` | 4 entries: `claude-sonnet-5`→“MiniMax M4”, `claude-opus-5`→“MiniMax M3.1-Flash”, `claude-haiku-4-5`→“MiniMax M3”, `claude-opus-4-8`→“DeepSeek-Flash-1214”; all `maxEffort:"max"`, `supports1m:true`, `prefer1m:false` | models shown in the picker; each `name` must exist in `routes` |
+| `defaultModelEffort` | `"max"` | default effort |
+| `modelDiscoveryEnabled`, `modelCatalogEnabled` | `false` | no `GET /v1/models`, no catalog download |
+| `skipWebFetchPreflight` | `true` | WebFetch without `api.anthropic.com` preflight |
+| `disableAutoUpdates`, `bootstrapEnabled` | `true`, `false` | no updates, no bootstrap config fetch |
+| `disableNonessentialTelemetry`, `disableEssentialTelemetry`, `disableNonessentialServices` | `true` | telemetry/services off |
+| `promptSuggestionEnabled`, `autoModeEnabled`, `inferenceCredentialHelperSilentRefreshEnabled` | `false` | no background model calls |
+| `dictationEnabled` | `true` | show dictation; served locally by `asr/` |
+| `builtinBrowserEnabled`, `builtinBrowserDefaultDomainPolicy` | `true`, `"allow"` | built-in browser on; guard still denies Anthropic/telemetry hosts |
+| `allowedPluginMarketplaces`, `userPluginMarketplacesEnabled` | official github marketplace, `true` | plugin marketplaces (network-dependent) |
+| `managedMcpServers` | `localsearch` stdio (`node` + `<REPO>/search/search-mcp.mjs`) | local web_search/fetch_url MCP server |
+
+`inferenceModels` entries accept `{ name, labelOverride, supports1m, prefer1m, anthropicFamilyTier, isFamilyDefault, behavesAs, maxEffort (low|medium|high|xhigh|max), minDesktopVersion }` (up to 200); `supports1m: true` adds a 1M-context picker variant that requests `<name>[1m]`, and the gateway routes it on the base id (see `resolveRoute` in `gateway/server.mjs`). See `PLAN.md` §3 for the full schema notes. To add a provider: add `providers.<id>` + `routes.<model>` in `gateway/providers.json`, add the key to `gateway/keys.env`, add the model to `inferenceModels`, re-run `scripts/apply-config.sh` and `build/assemble.sh`.
+
+## 7. Feature notes: dictation, terminal, computer use, browser, Cowork
+
+| Feature | Status in 3p mode | Notes |
+|---|---|---|
+| **Code tab / terminal** | Works | Embedded Claude Code harness. Needs the Claude Code CLI binary: preseed per `PLAN.md` §12 (e.g. `Claude.app/Contents/Resources/preseed/claude-code/darwin-arm64.zst` and/or `userData/claude-code/<sha256>/`) because the guard denies `downloads.claude.ai`. Terminal sessions use bundled `node-pty`; `assemble.sh` keeps `spawn-helper` executable and re-signs it. |
+| **Local dictation** | Works (offline) | `asr/` helper uses `SFSpeechRecognizer` with `requiresOnDeviceRecognition = true`; loopback WebSocket `ws://127.0.0.1:18099/user/dictation/stream` (subprotocol `claude.dictation.v1`). TCC prompts for Microphone/Speech Recognition on first use (attributed to `SpeechHelper.app` via `disclaim-spawn`). Language: system, `--language` from the webview, or `CLAUDE_LOCAL_ASR_LOCALE`. Set `dictationEnabled:false` to turn off. Env: `CLAUDE_LOCAL_ASR_DIR` (default `Resources/asr`), `CLAUDE_LOCAL_ASR_PORT` (18099), `CLAUDE_LOCAL_DICTATION_DEBUG=1`. |
+| **Computer use** | Not available natively | Stock computer use is 1p-only. Use a third-party computer-use MCP server (local stdio MCP servers work in 3p) with a vision model behind the gateway. The DMG's `computer_use.node`/`app-cu-helper` are present in the bundle but not wired in 3p. |
+| **Built-in browser** | Works, filtered | `builtinBrowserEnabled: true`; general web is allowed, Anthropic/telemetry hosts are denied by the guard. Set `false` to disable. |
+| **Cowork (Claude-tab tasks / Linux VM)** | Optional | Requires the VM bundle (`sources/vm-bundle/<sha>`, ~1.4 GB) and `smol-bin.arm64.img` from the DMG, preseeded per `PLAN.md` §12. Without them the VM cannot boot while Anthropic hosts are blocked and the Claude tab falls back to chat. VM traffic does not go through the Electron proxy. |
+| **WebFetch** | Works locally | `skipWebFetchPreflight: true`; domain limits via the guard. |
+| **Web search** | Local MCP | `localsearch` MCP (`web_search`, `fetch_url`) replaces the built-in server-side WebSearch. |
+| **Auto-approve (auto mode)** | Off by default | `autoModeEnabled: false`; `PLAN.md` §7 describes judge-based options. |
+| **Claude in Chrome, connectors, cloud sessions, marketplace** | Not available / disabled | Anthropic-hosted. |
+
+## 8. Verification checklist
+
+Automated static checks:
+
+```bash
+bash scripts/verify.sh
+```
+
+It fails if: forbidden artifacts are tracked (`sources/`, `keys.env`, `*.log`, `*.zst`, `*.dmg`, `*.asar`, `build/app/`, `node_modules/`, …), `gateway/keys.env` exists but is not gitignored, token-like strings or the real `MINIMAX_API_KEY` prefix appear in candidate files, hardcoded `/Users/<name>` paths exist, or any JSON/plist/JS/shell file fails syntax/lint; it also checks `managed.json` ≡ `managed.plist`.
+
+Manual checks after building:
+
+- [ ] `bash scripts/verify.sh` exits 0.
+- [ ] `git status --short` shows no untracked artifacts; `git ls-files` lists only our scripts/config/docs.
+- [ ] `ls build/app/Claude.app/Contents/Resources` shows `app.asar`, `app.asar.unpacked/`, `ion-dist.asar`, `managed.plist`, `asr/`, `smol-bin.arm64.img`.
+- [ ] `codesign --verify --deep --strict build/app/Claude.app` succeeds; `plutil -lint build/app/Claude.app/Contents/Resources/managed.plist` is OK.
+- [ ] `node build/tools/patch-asar.mjs` reports all 5 patches `already applied` on the built tree.
+- [ ] `curl -s http://127.0.0.1:8080/v1/models` returns the 4 routes; `gateway/gateway.log` shows `gateway (routes: …) listening on 127.0.0.1:8080`.
+- [ ] Model ping returns HTTP 200 for each of the 4 route ids (`POST /v1/messages` with `max_tokens: 1`; see `AGENTS.md` §6).
+- [ ] Guard tests (§4 / `AGENTS.md` §7): `claude.ai`, `api.anthropic.com`, `sentry.io` via the proxy → 403; `example.com` → 200.
+- [ ] `./guard/run.sh` opens the Claude window with no Anthropic login; `build/m1.log` contains `[bootstrap] managed plist = …/managed.plist` and `asr: local dictation server started`.
+- [ ] Model picker shows 4 models; the config health check (`getConfigHealth`) reports no warnings.
+- [ ] `guard/guard.log` shows no unexpected allowed Anthropic/telemetry hosts.
+- [ ] Manual smoke: send a message in a Code session (model from `inferenceModels`), switch model/effort in the picker, press Dictate and see text inserted (after granting Microphone + Speech Recognition), and `web_search` from the MCP server.
+
+## 9. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `assemble: WARNING smol-bin.arm64.img not found` | The original app isn't at `/Applications/Claude.app`; pass `SMOL_SRC=/path/to/smol-bin.arm64.img` (extract it from the DMG). Cowork VM will time out without it. |
+| Gateway returns 500 `MINIMAX_API_KEY missing in keys.env` | Create `gateway/keys.env` from `gateway/keys.env.example` and fill in the key; or export it in the gateway's environment. |
+| Gateway returns 403/503 with `GEO-…` logs | Geo guard: provider lists your exit country in `blockedCountries` (403), or `ipinfo.io` is unreachable (503, fail-closed). Use a VPN, adjust `blockedCountries`, or `GEO_GUARD_DISABLED=1` for local testing. |
+| App still asks for an Anthropic login | The managed plist wasn't picked up. Check `build/m1.log` for `[bootstrap] managed plist =`; ensure `managed.local.plist` was rendered before `assemble.sh`; or install the plist under `/Library/Managed Preferences/com.anthropic.claudefordesktop.plist`. |
+| Code session hangs / tries `downloads.claude.ai` | Preseed the Claude Code CLI binary (`PLAN.md` §12); the guard blocks Anthropic downloads. |
+| Dictation button missing or helper aborts (TCC SIGABRT) | Rebuild `asr/` (section 2.4) and re-run `assemble.sh` so `Resources/asr/{disclaim-spawn,speech-helper,SpeechHelper.app}` exist; confirm `node build/tools/patch-asar.mjs` was applied (CSP + `dictationAvailable`); grant Microphone + Speech Recognition to `SpeechHelper.app`. |
+| `patch-asar: FAILED … expected 1 match, found 0` | The extracted chunk isn't from Claude Desktop 19.56994.1 (or was already modified); re-extract `sources/dmg/app.asar.orig` and check the DMG version. |
+| `verify.sh` fails on the secret/path scan | A real key or `/Users/<name>` path leaked into a tracked file; move it to a gitignored file or replace it with a placeholder. |
+
+## 10. Secrets and repository hygiene
+
+- **Never commit**: Anthropic proprietary code/binaries (DMG contents, `app.asar`, `ion-dist.asar`, extracted tree, `Helpers/`, `app.asar.unpacked`, `smol-bin.arm64.img`, `claude.zst`, VM images, Electron zip), `gateway/keys.env`, logs, local configs (`build/config/managed.local.*`), built ASR binaries, `build/ud*`, `node_modules/`. `.gitignore` covers all of these and `scripts/verify.sh` fails if any becomes tracked.
+- **Keys**: the real provider key lives only in the gitignored `gateway/keys.env` (or the gateway's process env). The tracked templates carry placeholders only: `gateway/keys.env.example` (empty values), `build/config/managed.json` with `inferenceGatewayApiKey: "YOUR_LOCAL_GATEWAY_KEY"` (the gateway does not validate inbound auth; a real provider key must never be baked into the app bundle), and `/ABSOLUTE/PATH/TO/OpenClaudeDesctop` for paths.
+- `scripts/verify.sh` scans tracked/candidate files for token-like strings (`sk-…`, `ghp_…`, `AKIA…`, JWTs, `*_API_KEY=<value>` in non-example files), for fragments of the real key from `gateway/keys.env` (if present; the value is never printed), and for hardcoded `/Users/<name>` paths.
+
+## Reference links
+
+- Claude Desktop download: https://claude.ai/download
+- Electron releases: https://github.com/electron/electron/releases/tag/v45.8.2
+- Claude Code CLI releases: https://downloads.claude.ai/claude-code-releases/latest (pinned `2.1.355` in the app manifest)
+- VM bundle hash: https://downloads.claude.ai/releases/darwin/universal/19.56994.1/vm_hash
+- Managed-config schema notes and network audit: `PLAN.md` (§3, §12, §14)
+- MIT + NO CLAUDE License (MITNC-1.0) canonical text: https://github.com/delip/autorubric/blob/main/LICENSE
+
+## License
+
+[`MIT + NO CLAUDE License (MITNC-1.0)`](LICENSE) — a modified MIT license with a no-Anthropic exclusion; not an OSI-approved license. See [Legal notice](#legal-notice).

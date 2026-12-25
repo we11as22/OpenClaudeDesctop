@@ -1,0 +1,36 @@
+{
+  "name": "@ant/desktop",
+  "productName": "Claude",
+  "desktopName": "com.anthropic.Claude.desktop",
+  "version": "19.56994.1",
+  "versionBase": {
+    "major": 18,
+    "commit": "e39988533c099a52f02cf83550ac92a3e16125b0",
+    "depth": 247126,
+    "roll": 60000
+  },
+  "author": "Anthropic PBC",
+  "description": "Desktop application for Claude.ai",
+  "main": "bootstrap.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "//installConfig": "bun honours hoistingLimits \"workspaces\": with it, bun gives apps/desktop its own copy of a dependency it shares with another workspace, even where Desktop's pin equals the shared entry's version. Keep it: Desktop's latest publish check (installed() in packages/workflow-scripts/src/desktop-latest-publish/lib/sdk.ts) reads the SDK's package.json at apps/desktop/node_modules.",
+  "installConfig": {
+    "hoistingLimits": "workspaces"
+  },
+  "keywords": [],
+  "dependencies": {
+    "@ant/claude-for-chrome-mcp": "*",
+    "@ant/claude-native": "*",
+    "@ant/claude-swift": "*",
+    "@ant/computer-use-mcp": "*",
+    "@ant/imagine-server": "*",
+    "@loc/electron-window": "catalog:",
+    "https-proxy-agent": "^7.0.6",
+    "ws": "catalog:"
+  },
+  "optionalDependencies": {
+    "node-pty": "1.2.0-beta.18"
+  }
+}

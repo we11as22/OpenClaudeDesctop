@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.anthropic.claudefordesktop.local-asr-helper</string>
+	<key>CFBundleName</key>
+	<string>Claude Local Dictation</string>
+	<key>CFBundleDisplayName</key>
+	<string>Claude Local Dictation</string>
+	<key>CFBundleExecutable</key>
+	<string>speech-helper</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>LSBackgroundOnly</key>
+	<true/>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Claude uses on-device speech recognition to turn your voice into text in the app.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Claude needs your microphone for dictation and for content that you allow to use it.</string>
+</dict>
+</plist>

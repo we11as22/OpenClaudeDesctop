@@ -1,0 +1,41 @@
+{
+  "geo": {
+    "endpoint": "https://ipinfo.io/json",
+    "cacheTtlSec": 300,
+    "timeoutMs": 4000
+  },
+  "defaultRoute": "claude-sonnet-5",
+  "providers": {
+    "minimax": {
+      "displayName": "MiniMax",
+      "baseUrl": "https://api.minimax.io/anthropic",
+      "apiKeyEnv": "MINIMAX_API_KEY",
+      "blockedCountries": [
+        "RU",
+        "BY",
+        "IR",
+        "KP",
+        "SY",
+        "CU"
+      ]
+    }
+  },
+  "routes": {
+    "claude-sonnet-5": {
+      "provider": "minimax",
+      "upstreamModel": "MiniMax-M4"
+    },
+    "claude-opus-5": {
+      "provider": "minimax",
+      "upstreamModel": "MiniMax-M3.1-Flash"
+    },
+    "claude-haiku-4-5": {
+      "provider": "minimax",
+      "upstreamModel": "MiniMax-M3"
+    },
+    "claude-opus-4-8": {
+      "provider": "minimax",
+      "upstreamModel": "DeepSeek-Flash"
+    }
+  }
+}
