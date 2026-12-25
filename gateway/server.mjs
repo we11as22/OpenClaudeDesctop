@@ -242,8 +242,11 @@ function anthropicToOpenAI(body, upstreamModel) {
   const think = body.thinking && typeof body.thinking === 'object' ? body.thinking : null;
   const effortRaw = (body.output_config && typeof body.output_config === 'object' ? body.output_config.effort : undefined) ?? body.reasoning_effort;
   const effort = typeof effortRaw === 'string' ? effortRaw.trim().toLowerCase() : '';
-  const effortLevel = ({ max: 'high', xhigh: 'high', high: 'high', medium: 'medium', low: 'low' })[effort];
-  const thinkingOn = !!(think && (think.type === 'enabled' || think.type === 'adaptive')) || !!effortLevel;
+  // vLLM/Qwen chat template accepts low/high/xhigh only: "medium" and "max" fail with HTTP 400
+  // (Failed to apply chat template), so every level above low maps to high; unknown levels also fall back to high.
+  const offered = !!effort && effort !== 'none' && effort !== 'off' && effort !== 'disabled';
+  const effortLevel = offered ? ({ low: 'low' })[effort] ?? 'high' : undefined;
+  const thinkingOn = !!(think && (think.type === 'enabled' || think.type === 'adaptive')) || offered;
   out.chat_template_kwargs = { enable_thinking: thinkingOn };
   if (thinkingOn && effortLevel) out.reasoning_effort = effortLevel;
   const stream = !!body.stream;
@@ -463,6 +466,15 @@ async function handle(req, res) {
       return { id: r.id, type: 'model', display_name: displayName };
     });
     return json(res, 200, { data, has_more: false });
+  }
+  // Token counting must never reach a model: the CLI calls it repeatedly (context meter, compaction, titles).
+  // Anthropic answers { input_tokens }; estimate locally from the payload size and answer immediately.
+  if (req.method === 'POST' && /\/v1\/messages\/count_tokens\b/.test(url.pathname)) {
+    let cj = null; try { cj = JSON.parse(body || '{}'); } catch {}
+    const text = JSON.stringify(cj || body || '');
+    const inputTokens = Math.max(1, Math.ceil(text.length / 4));
+    log('COUNT_TOKENS', 'len=' + body.length, 'est=' + inputTokens, 'model=' + ((cj && cj.model) || '?'));
+    return json(res, 200, { input_tokens: inputTokens });
   }
   if (req.method === 'POST' && /\/v1\/messages/.test(url.pathname)) {
     const cfg = getConfig();
