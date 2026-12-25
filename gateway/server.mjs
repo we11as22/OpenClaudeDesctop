@@ -22,6 +22,19 @@ const keys = () => ({ ...loadKeys(), ...process.env });
 function json(res, code, obj) { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); }
 const errBody = (type, message) => ({ type: 'error', error: { type, message } });
 const short = (v, n = 200) => String(v == null ? '' : (v.message || v)).replace(/\s+/g, ' ').slice(0, n);
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+// Clamp a requested effort to the levels a route declares: exact match, else the next higher declared level, else the highest.
+function clampEffort(effort, allowed) {
+  const e = String(effort || '').trim().toLowerCase();
+  if (!e) return '';
+  if (!Array.isArray(allowed) || !allowed.length) return e;
+  if (allowed.includes(e)) return e;
+  if (e === 'default') return allowed.includes('high') ? 'high' : allowed[allowed.length - 1];
+  const idx = EFFORT_LEVELS.indexOf(e);
+  if (idx === -1) return allowed.includes('high') ? 'high' : allowed[allowed.length - 1];
+  for (const a of allowed) if (EFFORT_LEVELS.indexOf(a) > idx) return a;
+  return allowed[allowed.length - 1];
+}
 // Reasoning controls a client may send: output_config.effort (Claude Code/Desktop), reasoning_effort, thinking.type.
 const effortOf = (b) => { const e = b && b.output_config && typeof b.output_config === 'object' ? b.output_config.effort : undefined; const v = e ?? (b && b.reasoning_effort); return typeof v === 'string' ? v.trim().toLowerCase() : ''; };
 const thinkingOf = (b) => (b && b.thinking && typeof b.thinking === 'object' && typeof b.thinking.type === 'string') ? b.thinking.type : '';
@@ -45,7 +58,14 @@ function normalizeConfig(raw) {
     p.blockedCountries = (Array.isArray(p.blockedCountries) ? p.blockedCountries : []).map((c) => String(c).trim().toUpperCase()).filter(Boolean);
     p.protocol = String(p.protocol || 'anthropic').toLowerCase() === 'openai' ? 'openai' : 'anthropic';
   }
-  for (const [id, r] of Object.entries(cfg.routes)) { r.id = id; r.provider = String(r.provider || 'minimax'); if (!r.upstreamModel) r.upstreamModel = id; }
+  const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+  for (const [id, r] of Object.entries(cfg.routes)) {
+    r.id = id; r.provider = String(r.provider || 'minimax'); if (!r.upstreamModel) r.upstreamModel = id;
+    // Per-model lists live in providers.json: "efforts" = levels the route accepts (others are clamped to the next higher level),
+    // "contexts" = context sizes the model really supports (first is the default, the largest drives supports_1m/max_input_tokens).
+    r.efforts = Array.isArray(r.efforts) ? r.efforts.map((x) => String(x).trim().toLowerCase()).filter((x) => EFFORT_ORDER.includes(x)).sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b)) : [];
+    r.contexts = Array.isArray(r.contexts) ? r.contexts.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b) : [];
+  }
   if (!cfg.defaultRoute || !cfg.routes[cfg.defaultRoute]) {
     cfg.defaultRoute = cfg.routes['claude-sonnet-5'] ? 'claude-sonnet-5' : (Object.keys(cfg.routes)[0] || 'claude-sonnet-5');
   }
@@ -97,16 +117,27 @@ async function detectGeo(cfg) {
   const ttlMs = Math.max(0, Number(g.cacheTtlSec ?? 300)) * 1000;
   const endpoint = g.endpoint || 'https://ipinfo.io/json';
   if (geoCache && geoCache.endpoint === endpoint && Date.now() - geoCache.ts < ttlMs) return { ...geoCache, cached: true, source: 'cache' };
-  const timeoutMs = Math.max(100, Number(g.timeoutMs ?? 4000));
-  const resp = await fetch(endpoint, { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'oap-gateway-geo/1' }, signal: AbortSignal.timeout(timeoutMs) });
-  if (!resp.ok) throw new Error('geo endpoint HTTP ' + resp.status);
-  const j = await resp.json();
-  // ipinfo.io: {ip, country}; ipapi.co: {ip, country_code}; ip-api.com: {query, countryCode}
-  const country = String((j && (j.country || j.country_code || j.countryCode)) || '').trim().toUpperCase();
-  const ip = String((j && (j.ip || j.query)) || '').trim();
-  if (!/^[A-Z]{2}$/.test(country)) throw new Error('geo endpoint returned no valid country');
-  geoCache = { ip, country, ts: Date.now(), endpoint };
-  return { ...geoCache, cached: false, source: 'endpoint' };
+  const timeoutMs = Math.max(100, Number(g.timeoutMs ?? 6000));
+  // Still fail-closed (a blocked or unverifiable region never reaches the provider), but one quick retry
+  // keeps a single slow ipinfo answer from turning into a burst of 503s right after the cache expires.
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(endpoint, { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'oap-gateway-geo/1' }, signal: AbortSignal.timeout(timeoutMs) });
+      if (!resp.ok) throw new Error('geo endpoint HTTP ' + resp.status);
+      const j = await resp.json();
+      // ipinfo.io: {ip, country}; ipapi.co: {ip, country_code}; ip-api.com: {query, countryCode}
+      const country = String((j && (j.country || j.country_code || j.countryCode)) || '').trim().toUpperCase();
+      const ip = String((j && (j.ip || j.query)) || '').trim();
+      if (!/^[A-Z]{2}$/.test(country)) throw new Error('geo endpoint returned no valid country');
+      geoCache = { ip, country, ts: Date.now(), endpoint };
+      return { ...geoCache, cached: false, source: 'endpoint' };
+    } catch (e) {
+      lastErr = e;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  throw lastErr;
 }
 
 async function geoDecision(cfg, providerId, provider, ctx) {
@@ -163,7 +194,7 @@ function blockToOpenAIParts(blocks) {
   return parts;
 }
 
-function anthropicToOpenAI(body, upstreamModel) {
+function anthropicToOpenAI(body, upstreamModel, allowedEfforts) {
   const messages = [];
   // system prompt (string or array of text blocks)
   if (typeof body.system === 'string') { if (body.system) messages.push({ role: 'system', content: body.system }); }
@@ -245,7 +276,9 @@ function anthropicToOpenAI(body, upstreamModel) {
   // vLLM/Qwen chat template accepts low/high/xhigh only: "medium" and "max" fail with HTTP 400
   // (Failed to apply chat template), so every level above low maps to high; unknown levels also fall back to high.
   const offered = !!effort && effort !== 'none' && effort !== 'off' && effort !== 'disabled';
-  const effortLevel = offered ? ({ low: 'low' })[effort] ?? 'high' : undefined;
+  // Route-level "efforts" in providers.json decides the real levels; vLLM's Qwen template rejects medium/max (HTTP 400),
+  // so e.g. efforts ["low","high"] clamps medium/high/xhigh/max to high and keeps low as low.
+  const effortLevel = offered ? clampEffort(effort, allowedEfforts) : undefined;
   const thinkingOn = !!(think && (think.type === 'enabled' || think.type === 'adaptive')) || offered;
   out.chat_template_kwargs = { enable_thinking: thinkingOn };
   if (thinkingOn && effortLevel) out.reasoning_effort = effortLevel;
@@ -299,11 +332,11 @@ function sseWrite(res, event, data) {
   res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
 }
 
-async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys }) {
+async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts }) {
   if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=openai'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
   // API key is optional for OpenAI-protocol providers: alfa (self-hosted vLLM) needs no auth at all.
   const key = provider.apiKeyEnv ? (keys[provider.apiKeyEnv] || '') : '';
-  const oaReq = anthropicToOpenAI(jsonBody, upstreamModel);
+  const oaReq = anthropicToOpenAI(jsonBody, upstreamModel, routeEfforts);
   const stream = !!oaReq.stream;
   const headers = { 'content-type': 'application/json', accept: stream ? 'text/event-stream' : 'application/json' };
   if (key) headers.authorization = 'Bearer ' + key;
@@ -463,7 +496,15 @@ async function handle(req, res) {
       const p = cfg.providers[r.provider] || {};
       const label = p.displayName || r.provider;
       const displayName = r.provider === 'minimax' ? 'MiniMax ' + r.upstreamModel : (String(r.upstreamModel).toLowerCase().startsWith(String(label).toLowerCase()) ? r.upstreamModel : label + ' ' + r.upstreamModel);
-      return { id: r.id, type: 'model', display_name: displayName };
+      const maxCtx = r.contexts.length ? r.contexts[r.contexts.length - 1] : undefined;
+      const family = (String(r.id).match(/^claude-(opus|sonnet|haiku|fable|mythos)/) || [])[1];
+      return {
+        id: r.id, type: 'model', display_name: displayName,
+        ...(maxCtx !== undefined && { max_input_tokens: maxCtx, supports_1m: maxCtx >= 1000000 }),
+        ...(r.efforts.length && { max_effort_level: r.efforts[r.efforts.length - 1] }),
+        ...(family && { anthropic_family_tier: family }),
+        ...(r.contexts.length && { context_sizes: r.contexts }),
+      };
     });
     return json(res, 200, { data, has_more: false });
   }
@@ -499,6 +540,15 @@ async function handle(req, res) {
     let upBody = body;
     if (jsonBody) {
       jsonBody.model = upstreamModel;
+      // Clamp a requested effort to the levels this route declares (providers.json "efforts"), for every provider.
+      if (route.efforts.length) {
+        const requested = effortOf(jsonBody);
+        const clamped = requested ? clampEffort(requested, route.efforts) : '';
+        if (clamped && clamped !== requested) {
+          if (jsonBody.output_config && typeof jsonBody.output_config === 'object' && typeof jsonBody.output_config.effort === 'string') jsonBody.output_config = { ...jsonBody.output_config, effort: clamped };
+          if (typeof jsonBody.reasoning_effort === 'string') jsonBody.reasoning_effort = clamped;
+        }
+      }
       upBody = JSON.stringify(jsonBody);
       log('REQ', req.method, url.pathname + url.search, 'len=' + body.length, 'model=' + reqModel + '->' + upstreamModel, 'stream=' + !!jsonBody.stream, 'tools=' + ((jsonBody.tools && jsonBody.tools.length) || 0), 'max_tokens=' + jsonBody.max_tokens, 'effort=' + (effortOf(jsonBody) || '-'), 'thinking=' + (thinkingOf(jsonBody) || '-'));
     } else {
@@ -515,7 +565,7 @@ async function handle(req, res) {
 
     // OpenAI-protocol providers (e.g. alfa / self-hosted vLLM): translate Anthropic Messages <-> OpenAI Chat Completions.
     if (provider.protocol === 'openai') {
-      return handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys: k });
+      return handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: route.efforts });
     }
     const key = k[provider.apiKeyEnv || ''] || '';
     if (!key) {

@@ -2,7 +2,7 @@
   "geo": {
     "endpoint": "https://ipinfo.io/json",
     "cacheTtlSec": 300,
-    "timeoutMs": 4000
+    "timeoutMs": 6000
   },
   "defaultRoute": "claude-sonnet-5",
   "providers": {
@@ -18,24 +18,58 @@
         "SY",
         "CU"
       ]
+    },
+    "alfa": {
+      "displayName": "Qwen4 (alfa GPU)",
+      "baseUrl": "http://10.148.80.7:30003/v1",
+      "protocol": "openai",
+      "apiKeyEnv": "ALFA_API_KEY",
+      "blockedCountries": []
     }
   },
   "routes": {
-    "claude-sonnet-5": {
-      "provider": "minimax",
-      "upstreamModel": "MiniMax-M4"
-    },
     "claude-opus-5": {
       "provider": "minimax",
-      "upstreamModel": "MiniMax-M3.1-Flash"
+      "upstreamModel": "MiniMax-M4",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ]
+    },
+    "claude-sonnet-5": {
+      "provider": "minimax",
+      "upstreamModel": "DeepSeek-Flash",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ]
     },
     "claude-haiku-4-5": {
-      "provider": "minimax",
-      "upstreamModel": "MiniMax-M3"
-    },
-    "claude-opus-4-8": {
-      "provider": "minimax",
-      "upstreamModel": "DeepSeek-Flash"
+      "provider": "alfa",
+      "upstreamModel": "qwen4-35b-a3b",
+      "efforts": [
+        "low",
+        "high"
+      ],
+      "contexts": [
+        262144,
+        524288,
+        1048576
+      ]
     }
   }
 }
