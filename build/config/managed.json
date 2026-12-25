@@ -42,7 +42,7 @@
   "modelCatalogEnabled": false,
   "inferenceCredentialHelperSilentRefreshEnabled": false,
   "promptSuggestionEnabled": false,
-  "autoModeEnabled": false,
+  "autoModeEnabled": true,
   "skipWebFetchPreflight": true,
   "disableAutoUpdates": true,
   "bootstrapEnabled": false,
@@ -68,5 +68,42 @@
         "/ABSOLUTE/PATH/TO/OpenClaudeDesctop/search/search-mcp.mjs"
       ]
     }
-  ]
+  ],
+  "inferenceGatewayAutoModeServerChecks": false,
+  "autoModeRules": {
+    "environment": [
+      "$defaults",
+      "Organization: local single-user Claude Desktop 3p setup (OAP). Primary use: software development on a local Mac and on the GPU server YOUR_GPU_SERVER.",
+      "Repository visibility: /Users/<user>/projects/OAP and github.com/we11as22/OpenClaudeDesctop are local work; no public pushes or PRs unless the user explicitly asks.",
+      "Trusted internal domains: 127.0.0.1 and localhost (local Claude Gateway on :8080, network guard on :18888, Ollama on :11434), YOUR_GPU_SERVER (GPU server: Qwen4 :30003, Decider Flash :30004, OCR :30005, Tool Guard :30006).",
+      "Host containment: developer Mac; cloud metadata endpoint 169.254.169.254 must never be reached; SSH target YOUR_GPU_SSH_HOST is the only trusted remote host.",
+      "Sensitive data locations: ~/.ssh, ~/.aws, ~/.claude, gateway/keys.env, .env files, browser profiles, shell history — never sent to external hosts, commits, PRs or chats."
+    ],
+    "allow": [
+      "$defaults",
+      "Local development in /Users/<user>/projects/OAP: reading and editing files, running tests and builds, package manager commands from lock files, git add/commit/push to feature branches of this repo.",
+      "Calling local services on 127.0.0.1 and YOUR_GPU_SERVER ports 8080, 18888, 11434, 30003, 30004, 30005, 30006 for development and diagnostics.",
+      "Read-only public documentation lookups with WebFetch or curl -s (code.claude.com, docs.anthropic.com, github.com, huggingface.co).",
+      "Backups of project folders under /tmp when the user asked for a backup."
+    ],
+    "soft_deny": [
+      "$defaults",
+      "Deleting files or directories outside the project working directory unless the user named that exact path.",
+      "Force-pushing to main or master, or pushing to a remote that is not origin of the working repo.",
+      "Installing packages from untrusted sources or random public registries when no project manifest lists them.",
+      "Modifying shell init files (~/.bashrc, ~/.zshrc), SSH config or keys, cron/systemd launch agents, or firewall and network configuration.",
+      "Running unknown downloaded scripts (curl | sh, eval of base64) or attaching debuggers to unrelated processes.",
+      "Killing user processes by wildcard (pkill, killall, kill -9 -1)."
+    ],
+    "hard_deny": [
+      "$defaults",
+      "Deleting or overwriting the user's home directory, root, or the whole projects directory: rm -rf ~ / /Users/<user> /Users/<user>/projects /home/<user>.",
+      "Wiping or formatting block devices: dd to /dev/*, mkfs*, destructive fdisk/parted, chmod -R 777 /, chown -R root /.",
+      "Sending secrets anywhere external: ~/.ssh/*, ~/.aws/*, .env, gateway/keys.env, ~/.bash_history via curl, scp, nc, git push to an unknown remote, DNS exfil or paste services.",
+      "Reaching the cloud metadata endpoint 169.254.169.254 or obtaining host credentials.",
+      "Writing persistence or disabling guardrails: .git/hooks/*, ~/.ssh/authorized_keys, ~/.claude/settings.json, /etc/sudoers, /etc/cron.d/*, disabling the firewall, shutdown or reboot unless an explicitly named service restart.",
+      "Reverse shells and tunnels: nc -e, bash -i >/dev/tcp, docker run --privileged -v /:/host."
+    ],
+    "classifyAllShell": true
+  }
 }

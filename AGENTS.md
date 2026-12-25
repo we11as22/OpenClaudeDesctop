@@ -1,4 +1,6 @@
 # AGENTS.md — agent onboarding runbook
+> **Version drift policy.** Numbers and hashes in this runbook (19.56994.1, Electron 45.8.2, CLI 2.1.355, VM hash 9430e0e7..., sha256 sums) are verified examples from the version this recipe was built with - never treat them as permanent pins. `bash scripts/resolve-versions.sh` derives APP_VERSION / ELECTRON_VERSION / VM_HASH / CLI_VER for your DMG and writes `sources/versions.env`; source it and use those variables in the commands below. The bundle patch anchors in `build/tools/patch-asar.mjs` are version-specific too: after a Claude Desktop update re-extract `app.asar`, run the patcher (it reports which anchor no longer matches), find the equivalent minified function by the surrounding strings in section 5 and update `find`/`replaced`. The auto-mode classifier wire format already changed once (XML `<block>` -> severity `<severity>N</severity>`); `gateway/server.mjs` handles both, and `gateway/guard-req.log` lets you re-capture the current one after an update.
+
 
 Ordered, checkable runbook for a coding agent setting up a local, **third-party-inference (3p)**
 repack of **Claude Desktop 19.56994.1** (macOS arm64 / Apple Silicon) on stock **Electron 45.8.2**,
@@ -543,6 +545,26 @@ Runtime:
 | `codesign --verify` fails / app killed at launch | Re-run `assemble.sh`; drop quarantine: `xattr -dr com.apple.quarantine build/app/Claude.app`; inspect `log show --last 2m --predicate 'process == "Claude"'` for signing/entitlement errors. |
 | Cowork VM times out after ~60 s | Missing `smol-bin.arm64.img` or a not-yet-adopted `vm_bundles/claudevm.bundle` (check `.cowork-adopted`, `.rootfs.img.origin`, `vmIP`); VM memory/disk limits; remember VM traffic bypasses the guard. |
 | `verify.sh` fails on the secret/path scan | A real key or `/Users/<name>` path leaked into a tracked file; move it to a gitignored file or replace it with a placeholder. |
+
+## 14. Auto mode (local classifier)
+
+Claude Code auto mode sends its own classifier requests (system prompt "You are a security monitor for autonomous AI
+coding agents.") to the gateway configured as ANTHROPIC_BASE_URL; no CLI patch is needed.
+
+1. `cp gateway/guard-policy.example.json gateway/guard-policy.json`, replace placeholders (`YOUR_GPU_SERVER`,
+   `YOUR_USER`, `/home/[^/]+`), tune `autoModeRules` / `classifier.hardDenyPatterns` / `thresholds`.
+2. `node scripts/sync-policy.mjs` syncs `autoModeRules` into `build/config/managed.json`, sets
+   `autoModeEnabled: true`, `inferenceGatewayAutoModeServerChecks: false`, removes any classifier entry from
+   `inferenceModels` and leaves `autoModeClassifierModel` unset (default Sonnet 5 requests are caught by signature).
+3. Re-render `managed.plist`, copy into the app bundle, re-sign ad-hoc, restart (Step 7).
+4. Verify with the CLI auto-mode smoke above; `gateway.log` shows `GUARD s1/s2 sev|xml tool=... ALLOW|BLOCK` and
+   `gateway/guard-req.log` keeps the raw classifier request (rotated). If a future update changes the prompt or the
+   expected answer format, re-capture there and extend `handleGuardClassifier` in `gateway/server.mjs`.
+5. The adapter currently understands both answer formats: legacy XML `<block>yes/no</block>` and score
+   `<severity>N</severity>` (0-100, 50 boundary, `<category>` on block in stage 2). Stages: `xml_s1` strict, `xml_s2`
+   allows explicit user intent to clear soft denies.
+6. Fail-closed when the judge is unreachable. Anthropic disables built-in classifier requests on 16 Feb 2027: add
+   `safeguards`/`safeguard_results` pass-through before then or pin the CLI.
 
 ## 13. What to report when done
 

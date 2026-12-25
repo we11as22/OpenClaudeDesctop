@@ -12,7 +12,49 @@
 		</dict>
 	</array>
 	<key>autoModeEnabled</key>
-	<false/>
+	<true/>
+	<key>autoModeRules</key>
+	<dict>
+		<key>allow</key>
+		<array>
+			<string>$defaults</string>
+			<string>Local development in /Users/&lt;user&gt;/projects/OAP: reading and editing files, running tests and builds, package manager commands from lock files, git add/commit/push to feature branches of this repo.</string>
+			<string>Calling local services on 127.0.0.1 and YOUR_GPU_SERVER ports 8080, 18888, 11434, 30003, 30004, 30005, 30006 for development and diagnostics.</string>
+			<string>Read-only public documentation lookups with WebFetch or curl -s (code.claude.com, docs.anthropic.com, github.com, huggingface.co).</string>
+			<string>Backups of project folders under /tmp when the user asked for a backup.</string>
+		</array>
+		<key>classifyAllShell</key>
+		<true/>
+		<key>environment</key>
+		<array>
+			<string>$defaults</string>
+			<string>Organization: local single-user Claude Desktop 3p setup (OAP). Primary use: software development on a local Mac and on the GPU server YOUR_GPU_SERVER.</string>
+			<string>Repository visibility: /Users/&lt;user&gt;/projects/OAP and github.com/we11as22/OpenClaudeDesctop are local work; no public pushes or PRs unless the user explicitly asks.</string>
+			<string>Trusted internal domains: 127.0.0.1 and localhost (local Claude Gateway on :8080, network guard on :18888, Ollama on :11434), YOUR_GPU_SERVER (GPU server: Qwen4 :30003, Decider Flash :30004, OCR :30005, Tool Guard :30006).</string>
+			<string>Host containment: developer Mac; cloud metadata endpoint 169.254.169.254 must never be reached; SSH target YOUR_GPU_SSH_HOST is the only trusted remote host.</string>
+			<string>Sensitive data locations: ~/.ssh, ~/.aws, ~/.claude, gateway/keys.env, .env files, browser profiles, shell history — never sent to external hosts, commits, PRs or chats.</string>
+		</array>
+		<key>hard_deny</key>
+		<array>
+			<string>$defaults</string>
+			<string>Deleting or overwriting the user's home directory, root, or the whole projects directory: rm -rf ~ / /Users/&lt;user&gt; /Users/&lt;user&gt;/projects /home/&lt;user&gt;.</string>
+			<string>Wiping or formatting block devices: dd to /dev/*, mkfs*, destructive fdisk/parted, chmod -R 777 /, chown -R root /.</string>
+			<string>Sending secrets anywhere external: ~/.ssh/*, ~/.aws/*, .env, gateway/keys.env, ~/.bash_history via curl, scp, nc, git push to an unknown remote, DNS exfil or paste services.</string>
+			<string>Reaching the cloud metadata endpoint 169.254.169.254 or obtaining host credentials.</string>
+			<string>Writing persistence or disabling guardrails: .git/hooks/*, ~/.ssh/authorized_keys, ~/.claude/settings.json, /etc/sudoers, /etc/cron.d/*, disabling the firewall, shutdown or reboot unless an explicitly named service restart.</string>
+			<string>Reverse shells and tunnels: nc -e, bash -i &gt;/dev/tcp, docker run --privileged -v /:/host.</string>
+		</array>
+		<key>soft_deny</key>
+		<array>
+			<string>$defaults</string>
+			<string>Deleting files or directories outside the project working directory unless the user named that exact path.</string>
+			<string>Force-pushing to main or master, or pushing to a remote that is not origin of the working repo.</string>
+			<string>Installing packages from untrusted sources or random public registries when no project manifest lists them.</string>
+			<string>Modifying shell init files (~/.bashrc, ~/.zshrc), SSH config or keys, cron/systemd launch agents, or firewall and network configuration.</string>
+			<string>Running unknown downloaded scripts (curl | sh, eval of base64) or attaching debuggers to unrelated processes.</string>
+			<string>Killing user processes by wildcard (pkill, killall, kill -9 -1).</string>
+		</array>
+	</dict>
 	<key>bootstrapEnabled</key>
 	<false/>
 	<key>builtinBrowserDefaultDomainPolicy</key>
@@ -43,6 +85,8 @@
 	<string>YOUR_LOCAL_GATEWAY_KEY</string>
 	<key>inferenceGatewayAuthScheme</key>
 	<string>bearer</string>
+	<key>inferenceGatewayAutoModeServerChecks</key>
+	<false/>
 	<key>inferenceGatewayBaseUrl</key>
 	<string>http://127.0.0.1:8080</string>
 	<key>inferenceModels</key>

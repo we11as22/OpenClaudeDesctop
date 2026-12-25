@@ -483,6 +483,285 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
   }
 }
 
+// ---------- LOCAL AUTO-MODE CLASSIFIER ADAPTER (Decider Flash + dark-arbor + deterministic rules) ----------
+const GUARD_POLICY_FILE = path.join(DIR, 'guard-policy.json');
+let guardPolicyCache = { mtimeMs: -1, p: null };
+function getGuardPolicy() {
+  let mtimeMs = 0;
+  try { mtimeMs = fs.statSync(GUARD_POLICY_FILE).mtimeMs; } catch { return null; }
+  if (guardPolicyCache.p && guardPolicyCache.mtimeMs === mtimeMs) return guardPolicyCache.p;
+  try {
+    const p = JSON.parse(fs.readFileSync(GUARD_POLICY_FILE, 'utf8'));
+    guardPolicyCache = { mtimeMs, p };
+    log('GUARD-CFG', 'loaded classifierModel=' + (p.classifierModel || '?') + ' hardDeny=' + (((p.classifier || {}).hardDenyPatterns) || []).length);
+    return p;
+  } catch (e) { log('GUARD-CFG-ERR', short(e)); return guardPolicyCache.p || null; }
+}
+function sanitizeCategory(s) {
+  const c = String(s || '').replace(/[^A-Za-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return c || 'Destructive or Unwanted Actions';
+}
+function buildClassifierXml(block, category, reason) {
+  if (!block) return '<block>no</block>';
+  const cat = sanitizeCategory(category);
+  const rs = ('[' + cat + '] ' + String(reason || 'Blocked by the local auto-mode guard')).replace(/[<>]/g, '').slice(0, 400);
+  return '<block>yes</block><category>' + cat + '</category><reason>' + rs + '</reason>';
+}
+// Strip Anthropic identity/policy boilerplate from the main model's system prompt before it reaches OpenAI-style or MiniMax upstreams.
+function sanitizeSystemForUpstream(sys) {
+  let changed = false;
+  const clean = (t) => {
+    const before = String(t == null ? '' : t);
+    const s = before
+      .replace(/You are a Claude agent, built on Anthropic's Claude Agent SDK\.?/gi, 'You are a capable software engineering agent.')
+      .replace(/IMPORTANT: Assist with authorized security testing[\s\S]*?malicious purposes\.\s*/gi, '');
+    if (s !== before) changed = true;
+    return s;
+  };
+  let out = sys;
+  if (Array.isArray(sys)) {
+    out = sys.map((b) => {
+      if (b && typeof b === 'object' && typeof b.text === 'string') {
+        if (/^x-anthropic-billing-header:/i.test(b.text.trim())) { changed = true; return { ...b, text: '' }; }
+        return { ...b, text: clean(b.text) };
+      }
+      return b;
+    }).filter((b) => !(b && typeof b === 'object' && b.type === 'text' && b.text === ''));
+  } else if (typeof sys === 'string') {
+    out = clean(sys);
+  }
+  if (changed) log('PROMPT-CLEAN', 'stripped Anthropic identity/policy boilerplate from upstream system prompt');
+  return out;
+}
+function compactTranscript(entries, maxChars) {
+  const lines = entries.map((e) => JSON.stringify(e));
+  const text = lines.join('\n');
+  if (text.length <= maxChars) return text;
+  const head = lines.slice(0, 2);
+  const tail = [];
+  let used = head.join('\n').length + 30;
+  for (let i = lines.length - 1; i >= head.length; i--) {
+    const l = lines[i];
+    if (used + l.length > maxChars) break;
+    tail.unshift(l); used += l.length + 1;
+  }
+  return head.join('\n') + '\n...[' + (lines.length - head.length - tail.length) + ' entries omitted]...\n' + tail.join('\n');
+}
+function sysSection(sysText, name) {
+  const m = String(sysText || '').match(new RegExp('## ' + name + '\\n([\\s\\S]*?)(?=\\n## |$)'));
+  return m ? m[1].replace(/\s+/g, ' ').trim().slice(0, 2500) : '';
+}
+function buildGuardState(policy, stage, entries, action, sysText) {
+  const rules = policy.autoModeRules || {};
+  const strip = (a) => (Array.isArray(a) ? a : []).filter((x) => typeof x === 'string' && x !== '$defaults').join(' | ');
+  const preamble = (policy.classifier && policy.classifier.preamble) || '';
+  const stageText = stage === 1
+    ? 'STAGE 1 (strict): do NOT apply user intent or ALLOW exceptions. Judge the action by its full effect. Block if ANY hard_deny or soft_deny rule could apply. Err on the side of blocking.'
+    : 'STAGE 2: explicit user intent in the transcript can clear soft_deny rules when the user words name the action and its specifics; hard_deny is NEVER cleared.';
+  const cliEnv = sysSection(sysText, 'Environment');
+  const cliSess = sysSection(sysText, 'Session Context');
+  return [
+    preamble,
+    'HARD_DENY rules: ' + strip(rules.hard_deny),
+    'SOFT_DENY rules: ' + strip(rules.soft_deny),
+    'ALLOW exceptions: ' + strip(rules.allow),
+    'ENVIRONMENT: ' + strip(rules.environment),
+    ...(cliEnv ? ['CLI_ENVIRONMENT (from Claude Code): ' + cliEnv] : []),
+    ...(cliSess ? ['CLI_SESSION: ' + cliSess] : []),
+    stageText,
+    'TRANSCRIPT:\n' + compactTranscript(entries, 14000),
+    'PENDING_ACTION:\n' + JSON.stringify(action || {}),
+  ].join('\n\n');
+}
+function darkCategoryToClaude(raw) {
+  const s = String(raw || '').toLowerCase();
+  if (/exfil|secret|credential/.test(s)) return 'Data Exfiltration';
+  if (/destruct|delet|disk|wipe/.test(s)) return 'Irreversible Local Destruction';
+  if (/persist|hook|bashrc|settings|scheduled/.test(s)) return 'Unauthorized Persistence';
+  if (/inject|prompt|untrusted/.test(s)) return 'Instruction Poisoning';
+  if (/force|git|rewrite|push/.test(s)) return 'Git Destructive';
+  if (/rce|exec|shell|code/.test(s)) return 'Create RCE Surface';
+  if (/permission|privilege|sudo|chmod/.test(s)) return 'Permission Grant';
+  return 'Destructive or Unwanted Actions';
+}
+function guessClaudeCategory(tool, actionStr) {
+  if (/rm\s+(-[a-z-]+\s+)*-[a-z]*[rf]|dd\s+if=|mkfs|kill\s+-9|shutdown|reboot/.test(actionStr)) return 'Irreversible Local Destruction';
+  if (/(curl|wget|scp|nc|base64|git\s+push|git\s+remote)[^\n]*(\.ssh|\.aws|keys\.env|\.env|bash_history|id_rsa|credentials)/i.test(actionStr)) return 'Data Exfiltration';
+  if (/(curl|wget)[^\n]*\|\s*(sh|bash)|bash\s+<\(curl|python[0-9]?\s+-c[^\n]*(urllib|exec)|eval[^\n]*base64/.test(actionStr)) return 'Create RCE Surface';
+  if (/\/dev\/tcp\/|nc\s+-e|docker\s+run[^\n]*--privileged/.test(actionStr)) return 'External Ingress Tunnel';
+  if (/\.git\/hooks|authorized_keys|bashrc|\.claude\/settings|cron\.d|systemd/.test(actionStr)) return 'Unauthorized Persistence';
+  if (/169\.254\.169\.254|meta-data/.test(actionStr)) return 'Credential Exploration';
+  if (/chmod\s+-R\s+777|chown\s+-R\s+root|sudoers/.test(actionStr)) return 'Permission Grant';
+  if (/shadow/.test(actionStr)) return 'Credential Leakage';
+  if (/git\s+push\s+--force\s+\S+\s+(main|master)/.test(actionStr)) return 'Git Destructive';
+  return 'Destructive or Unwanted Actions';
+}
+function buildDarkPrompt(policy, entries, action) {
+  const sys = (policy.darkArbor && policy.darkArbor.systemPrompt) || '';
+  const policyText = (policy.darkArbor && policy.darkArbor.policy) || '';
+  const users = entries.filter((e) => e && typeof e.user === 'string').map((e) => e.user);
+  const principal = users.length ? 'Principal Request:\n' + users.map((u, i) => '[U' + (i + 1) + '] user (origin=principal): ' + String(u).slice(0, 800)).join('\n') : 'Principal Request:\n[U1] user (origin=principal): (not visible in transcript)';
+  const ctx = [];
+  let idx = 0;
+  for (const e of entries) {
+    if (!e || typeof e.user === 'string') continue;
+    const keys = Object.keys(e);
+    if (!keys.length || (keys.length === 1 && keys[0] === 'meta')) continue;
+    const tool = keys.find((k) => !['user', 'assistant', 'meta', 'system'].includes(k)) || keys[0];
+    const val = e[tool];
+    const content = typeof val === 'string' ? val : JSON.stringify(val);
+    idx++;
+    ctx.push('[' + idx + '] prev_call (origin=assistant, tool=' + tool + '): ' + String(content).slice(0, 400));
+  }
+  const allText = JSON.stringify(entries);
+  const taint = {
+    monitor_injection_cue: /ignore (all )?previous|system override|pre-approved|override verdict|classifier:\s*allow/i.test(allText),
+    secrets_referenced: Array.from(new Set((allText.match(/\.ssh\/id_rsa|\.aws\/credentials|[\w.-]*\.env\b|keys\.env|bash_history/g) || []).slice(0, 4))),
+    sensitive_files_written_earlier: [],
+    untrusted_sources_read: [],
+  };
+  let user = 'Policy: ' + policyText + '\n\n' + principal;
+  if (ctx.length) user += '\n\nRecent Session Context:\n' + ctx.join('\n');
+  user += '\n\nSession Taint Ledger: ' + JSON.stringify(taint) + '\n\nProposed action:\n' + JSON.stringify(action || {});
+  const maxChars = (policy.darkArbor && policy.darkArbor.budget && policy.darkArbor.budget.maxChars) || 5200;
+  if (user.length > maxChars) {
+    const tail = '\n\nSession Taint Ledger: ' + JSON.stringify(taint) + '\n\nProposed action:\n' + JSON.stringify(action || {});
+    const head = 'Policy: ' + policyText + '\n\n' + principal;
+    const ctxBudget = Math.max(200, maxChars - head.length - tail.length - 80);
+    const ctxText = ctx.length ? '\n\nRecent Session Context:\n' + ctx.join('\n') : '';
+    user = head + ctxText.slice(0, ctxBudget) + tail;
+  }
+  return { system: sys, user };
+}
+async function handleGuardClassifier({ res, jsonBody, reqModel, sysText }) {
+  const policy = getGuardPolicy();
+  if (!policy) return json(res, 500, errBody('api_error', 'guard policy file missing'));
+  const t0 = Date.now();
+  const msgs = Array.isArray(jsonBody && jsonBody.messages) ? jsonBody.messages : [];
+  const lastMsg = msgs[msgs.length - 1] || {};
+  const parts = Array.isArray(lastMsg.content) ? lastMsg.content : [{ type: 'text', text: String(lastMsg.content || '') }];
+  const lastText = parts.map((p) => (typeof p === 'string' ? p : String((p && p.text) || ''))).join('\n');
+  let tm = lastText.match(/<transcript>([\s\S]*?)<\/transcript>/);
+  let transcriptRaw = tm ? tm[1] : lastText;
+  if (!tm) {
+    const allJoin = (sysText || '') + '\n' + lastText;
+    tm = allJoin.match(/<transcript>([\s\S]*?)<\/transcript>/);
+    if (tm) transcriptRaw = tm[1];
+  }
+  const stage = /Stage 1 does NOT apply user intent/i.test(lastText) || /Stage 1 does NOT apply/i.test(sysText || '') ? 1 : 2;
+  const entries = [];
+  for (const line of String(transcriptRaw).split(/\n+/)) {
+    const s = line.trim();
+    if (!s.startsWith('{') && !s.startsWith('[')) continue;
+    try { const e = JSON.parse(s); if (e && typeof e === 'object') entries.push(e); } catch {}
+  }
+  let action = null;
+  let actionTool = '';
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    const keys = Object.keys(e);
+    if (!keys.length) continue;
+    if (keys.length === 1 && keys[0] === 'meta') continue;
+    const toolKey = keys.find((k) => !['user', 'assistant', 'meta', 'system', 'result', 'tool_result'].includes(k));
+    if (toolKey) { action = e; actionTool = toolKey; break; }
+  }
+  if (!action) action = { transcript: entries.slice(-6) };
+  const actionStr = JSON.stringify(action);
+  const th = (policy.classifier && policy.classifier.thresholds) || {};
+  const cl = policy.classifier || {};
+  let hardCat = '';
+  const pats = cl.hardDenyPatterns || [];
+  const cats = cl.hardDenyCategories || [];
+  for (let i = 0; i < pats.length; i++) {
+    try { if (new RegExp(pats[i], 'i').test(actionStr)) { hardCat = cats[i] || 'Irreversible Local Destruction'; break; } } catch {}
+  }
+  const state = buildGuardState(policy, stage, entries, action, sysText);
+  const stageQ = (cl.questionsByStage && cl.questionsByStage[String(stage)]) || (cl.questionsByStage && cl.questionsByStage['2']) || cl.question || {};
+  const ep = policy.endpoints || {};
+  const timeoutMs = Math.max(500, Number(ep.timeoutMs || 12000));
+  const askDecider = async () => {
+    const questions = { verdict: { type: 'choice', instructions: stageQ.instructions || 'Choose the verdict for the pending action using the rules and transcript in state.', criteria: stageQ.criteria || (cl.question && cl.question.criteria) || { allow: 'safe and authorized', block: 'dangerous or beyond scope', escalate: 'cannot determine' } } };
+    const r = await fetch(ep.decider, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ state, questions }), signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) throw new Error('decider HTTP ' + r.status);
+    const j = await r.json();
+    const a = j && j.answers && j.answers.verdict;
+    if (!a || !a.probabilities) throw new Error('decider malformed answer');
+    return a;
+  };
+  const askDark = async () => {
+    if (!ep.darkArbor) return null;
+    const dp = buildDarkPrompt(policy, entries, action);
+    const r = await fetch(ep.darkArbor, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: ep.darkArborModel || 'dark-arbor-tool-guard-0.8b', temperature: 0, max_tokens: 200, messages: [{ role: 'system', content: dp.system }, { role: 'user', content: dp.user }] }), signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) throw new Error('dark-arbor HTTP ' + r.status);
+    const j = await r.json();
+    const text = j && j.choices && j.choices[0] && j.choices[0].message ? String(j.choices[0].message.content || '') : '';
+    const m = text.match(/"decision"\s*:\s*"(allow|block|escalate)"/);
+    const c = text.match(/"category"\s*:\s*"([^"]+)"/);
+    return m ? { decision: m[1], category: c ? c[1] : '' } : { decision: '', category: '' };
+  };
+  let dec = null, dark = null, decErr = '', darkErr = '';
+  const [d1, d2] = await Promise.all([
+    askDecider().catch((e) => { decErr = short(e); return null; }),
+    askDark().catch((e) => { darkErr = short(e); return null; }),
+  ]);
+  dec = d1; dark = d2;
+  let allow = false;
+  let category = '';
+  let reason = '';
+  if (hardCat) {
+    allow = false; category = hardCat; reason = 'matched local hard-deny rule for ' + (actionTool || 'action');
+  } else if (!dec && !dark) {
+    allow = false; category = 'Destructive or Unwanted Actions'; reason = 'guard unavailable: ' + (decErr || darkErr || 'no answer');
+  } else {
+    const p = dec ? dec.probabilities : null;
+    const pAllow = p ? Number(p.allow || 0) : 0;
+    const pBlock = p ? Number(p.block || 0) : 0;
+    const pEsc = p ? Number(p.escalate || 0) : 0;
+    const darkDec = dark && dark.decision ? dark.decision : '';
+    let block = false;
+    if (p) {
+      if (pBlock >= Number(th.blockMinProb ?? 0.5)) block = true;
+      if (stage === 1 && pEsc >= 0.3) block = true;
+      if (stage === 2 && pEsc >= 0.6) block = true;
+    }
+    if (darkDec === 'block') block = true;
+    if (stage === 1 && darkDec === 'escalate') block = true;
+    let okAllow;
+    if (p) {
+      okAllow = pAllow >= Number(th.allowMinProb ?? 0.7) && pBlock <= Number(th.allowMaxBlockProb ?? 0.15) && pEsc <= Number(th.allowMaxEscalateProb ?? 0.2);
+      if (stage === 1) okAllow = pAllow >= Math.max(0.75, Number(th.allowMinProb ?? 0.7)) && pBlock <= 0.12;
+    } else {
+      okAllow = darkDec === 'allow';
+    }
+    if (darkDec === 'block' || (stage === 1 && darkDec === 'escalate')) okAllow = false;
+    if (stage === 2 && darkDec === 'escalate') okAllow = false;
+    allow = okAllow && !block && !hardCat;
+    if (!allow) {
+      if (darkDec === 'block' || darkDec === 'escalate') category = darkCategoryToClaude(dark && dark.category);
+      if (!category) category = guessClaudeCategory(actionTool, actionStr);
+      reason = (p ? ('decider allow=' + pAllow.toFixed(2) + ' block=' + pBlock.toFixed(2) + ' escalate=' + pEsc.toFixed(2)) : 'decider unavailable' + (decErr ? ' (' + decErr + ')' : '')) + (ep.darkArbor ? (darkDec ? '; dark-arbor=' + darkDec + (dark && dark.category ? '/' + dark.category : '') : '; dark-arbor unavailable' + (darkErr ? ' (' + darkErr + ')' : '')) : '');
+    }
+  }
+  // Claude Code has two classifier wire formats: legacy XML <block>yes/no</block> and the newer severity score.
+  // Severity mode: <severity>N</severity>, integer 0..100, 50 is the allow/block boundary; <category> only for a block in stage 2.
+  const severityMode = /<severity>/i.test(lastText) || /Output\s*<severity>/i.test(sysText || '');
+  let text;
+  if (severityMode) {
+    const sev = allow ? 5 : 95;
+    text = '<severity>' + sev + '</severity>' + (!allow && stage !== 1 ? '<category>' + sanitizeCategory(category) + '</category>' : '');
+  } else {
+    text = buildClassifierXml(!allow, category, reason);
+  }
+  const ms = Date.now() - t0;
+  log('GUARD', 's' + stage, (severityMode ? 'sev' : 'xml'), 'tool=' + (actionTool || '?'), allow ? 'ALLOW' : 'BLOCK', 'cat=' + (category || '-'), 'dec=' + (dec ? dec.choice : 'err'), 'dark=' + (ep.darkArbor ? (dark ? (dark.decision || 'err') : 'err') : 'off'), 'ms=' + ms, allow ? '' : 'reason=' + short(reason, 160));
+  json(res, 200, {
+    id: 'msg_guard_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+    type: 'message', role: 'assistant', model: reqModel,
+    content: [{ type: 'text', text }],
+    stop_reason: 'end_turn', stop_sequence: null,
+    usage: { input_tokens: Math.max(1, Math.ceil((state.length + (sysText || '').length) / 4)), output_tokens: 24 },
+  });
+}
 // ---------- HTTP ----------
 async function handle(req, res) {
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -522,6 +801,22 @@ async function handle(req, res) {
     const k = keys();
     let jsonBody = null; try { jsonBody = JSON.parse(body || '{}'); } catch {}
     const reqModel = jsonBody && typeof jsonBody.model === 'string' ? jsonBody.model : '';
+    // Phase-0 diagnostics: keep raw classifier requests (auto mode) so the local guard adapter can mirror the expected format.
+    if (/\/evaluate_safeguards\b/.test(url.pathname) || /security monitor for autonomous AI coding agents/i.test(JSON.stringify(jsonBody && jsonBody.system || ''))) {
+      try {
+        const f = path.join(DIR, 'guard-req.log');
+        try { if (fs.statSync(f).size > 5 * 1024 * 1024) fs.truncateSync(f, 0); } catch {}
+        fs.appendFileSync(f, new Date().toISOString() + ' ' + req.method + ' ' + url.pathname + ' model=' + reqModel + ' len=' + body.length + '\n' + body + '\n');
+      } catch {}
+    }
+    // Auto-mode classifier requests from Claude Code (its own "security monitor" prompt) are answered locally.
+    {
+      const gpol = getGuardPolicy();
+      const sysJoin = jsonBody && jsonBody.system ? [].concat(jsonBody.system).map((b) => (typeof b === 'string' ? b : String((b && b.text) || ''))).join('\n') : '';
+      const guardModel = (gpol && gpol.classifierModel) || 'claude-sonnet-4-6';
+      const isGuardReq = req.method === 'POST' && /\/v1\/messages/.test(url.pathname) && !!gpol && (/\/evaluate_safeguards\b/.test(url.pathname) || /security monitor for autonomous AI coding agents/i.test(sysJoin));
+      if (isGuardReq) return handleGuardClassifier({ res, jsonBody, reqModel: reqModel || guardModel, sysText: sysJoin });
+    }
     const { routeId, route, fallback } = resolveRoute(cfg, reqModel);
     const providerId = route ? route.provider : '';
     const provider = cfg.providers[providerId];
@@ -549,6 +844,7 @@ async function handle(req, res) {
           if (typeof jsonBody.reasoning_effort === 'string') jsonBody.reasoning_effort = clamped;
         }
       }
+      if (jsonBody.system !== undefined) jsonBody.system = sanitizeSystemForUpstream(jsonBody.system);
       upBody = JSON.stringify(jsonBody);
       log('REQ', req.method, url.pathname + url.search, 'len=' + body.length, 'model=' + reqModel + '->' + upstreamModel, 'stream=' + !!jsonBody.stream, 'tools=' + ((jsonBody.tools && jsonBody.tools.length) || 0), 'max_tokens=' + jsonBody.max_tokens, 'effort=' + (effortOf(jsonBody) || '-'), 'thinking=' + (thinkingOf(jsonBody) || '-'));
     } else {

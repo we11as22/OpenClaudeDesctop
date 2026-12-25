@@ -21,7 +21,7 @@
     },
     "alfa": {
       "displayName": "Qwen4 (alfa GPU)",
-      "baseUrl": "http://10.148.80.7:30003/v1",
+      "baseUrl": "http://YOUR_GPU_SERVER:30003/v1",
       "protocol": "openai",
       "apiKeyEnv": "ALFA_API_KEY",
       "blockedCountries": []
