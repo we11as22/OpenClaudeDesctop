@@ -270,7 +270,8 @@ node gateway/server.mjs                        # listens on 127.0.0.1:8080
       "baseUrl": "http://10.148.80.7:30014/v1",
       "protocol": "openai",
       "apiKeyEnv": "ALFA_API_KEY",
-      "blockedCountries": []
+      "blockedCountries": [],
+      "keyOptional": true
     },
     "grok": {
       "displayName": "Grok (xAI)",
@@ -287,13 +288,29 @@ node gateway/server.mjs                        # listens on 127.0.0.1:8080
       ]
     }
   },
+  "roles": {
+    "tiers": {
+      "opus": [
+        "minimax-m4"
+      ],
+      "sonnet": [
+        "deepseek-flash",
+        "grok-4.7"
+      ],
+      "haiku": [
+        "muse-glimmer-1.5-fp8"
+      ]
+    }
+  },
+  "policies": {
+    "explicitModel": "strict",
+    "roleOnUnavailable": "session"
+  },
   "routes": {
     "deepseek-flash": {
       "provider": "minimax",
       "upstreamModel": "DeepSeek-Flash",
       "label": "DeepSeek-Flash",
-      "familyTier": "sonnet",
-      "isFamilyDefault": true,
       "efforts": [
         "low",
         "medium",
@@ -313,8 +330,6 @@ node gateway/server.mjs                        # listens on 127.0.0.1:8080
       "provider": "minimax",
       "upstreamModel": "MiniMax-M4",
       "label": "MiniMax M4",
-      "familyTier": "opus",
-      "isFamilyDefault": true,
       "efforts": [
         "low",
         "medium",
@@ -335,8 +350,6 @@ node gateway/server.mjs                        # listens on 127.0.0.1:8080
       "upstreamModel": "muse-glimmer-1.5-fp8",
       "label": "Muse Glimmer 1.5",
       "description": "1M context window",
-      "familyTier": "haiku",
-      "isFamilyDefault": true,
       "supports1m": true,
       "prefer1m": true,
       "maxEffort": "xhigh",
@@ -364,14 +377,13 @@ node gateway/server.mjs                        # listens on 127.0.0.1:8080
       "contexts": [
         500000
       ],
-      "familyTier": "sonnet",
       "description": "500k context window"
     }
   }
 }
 ```
 
-- `routes.<id>` is the model id the app requests (with discovery it is the id from `/v1/models`; legacy aliases can be hidden from the picker with `hidden: true`); `upstreamModel` is sent to the provider; `provider` names an entry in `providers`. Route metadata for the picker: `label`, `description`, `familyTier` (sonnet/opus/haiku), `isFamilyDefault`, `efforts` (also exposed as `effort_levels`), `maxEffort`, `contexts`, `supports1m`/`prefer1m`.
+- `routes.<id>` is the model id the app requests (with discovery it is the id from `/v1/models`; legacy aliases can be hidden with `hidden: true`); `upstreamModel` is sent to the provider; `provider` names an entry in `providers`. Route metadata for the picker: `label`, `description`, `efforts` (also `effort_levels`), `maxEffort`, `contexts`, `supports1m`/`prefer1m`; tier membership/defaults live in `roles.tiers`, not on routes.
 - The file is hot-reloaded when its mtime changes (errors keep the last good config). Missing file → built-in MiniMax defaults.
 - `blockedCountries` empty/absent → no geo check for that provider.
 - `providers.<id>.protocol: "openai"` switches the provider to the Anthropic↔OpenAI Chat Completions translator (`POST <baseUrl>/chat/completions`); `apiKeyEnv` is sent as `Authorization: Bearer` (may be omitted for keyless local endpoints). Add `chatTemplateKwargs: true` only for vLLM/Qwen endpoints — it sends `chat_template_kwargs.enable_thinking`, which other OpenAI-compatible vendors reject. Reasoning controls go out as `reasoning_effort`, clamped to the route's `efforts`.
@@ -438,7 +450,7 @@ Quick test: `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","param
 
 **Legacy static-list notes (the template now uses gateway discovery — see Model discovery above).** `inferenceModels` entries accept `{ name, labelOverride, supports1m, prefer1m, anthropicFamilyTier, isFamilyDefault, behavesAs, maxEffort (low|medium|high|xhigh|max), minDesktopVersion }` (up to 200). Stock Desktop silently drops any `inferenceModels` entry whose name looks like a non-Anthropic vendor (e.g. `grok-4.7`); the `gateway-model-names` bundle patch lifts that check for the `gateway` provider. Without the patch keep a `claude-*`-looking `name` and put the real name in `labelOverride`. `labelOverride` is the picker title — use the real model name (no tier suffix in parentheses; it is only cosmetic). `supports1m: true` makes the model offer 1M context: with `prefer1m: true` the picker shows a single entry that requests `<name>[1m]`, while `prefer1m: false` shows two entries (`<label>` and `<label> 1M`); the gateway routes `<name>[1m]` on the base id (see `resolveRoute` in `gateway/server.mjs`). Set `supports1m: false` for models without a 1M window. Context size is not a separate field: the app hands the model ID to the embedded Claude Code CLI, which maps `claude-*-5[1m]`/`claude-haiku-4-5[1m]` to a 1,000,000-token window and plain names to their family default (e.g. `claude-haiku-4-5` → 200,000); for a custom/unrecognized id set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to its real window — e.g. `~/.claude/settings.json` `{"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "500000"}}` (or the launch environment). The CLI applies it to unrecognized ids only and ignores it for known catalog ids unless `DISABLE_COMPACT` is also set, so 1M routes keep 1M; auto-compact triggers around 96% of the declared window (500000 → `effectiveWindow=480000`). Tier roles follow the model family: the small/fast role (session titles, background helpers) takes the `haiku`-tier entry, the main model is the user's picker choice and the capable/heavy role takes the `opus`-tier entry — so keep three routes named `claude-haiku-4-5`, `claude-sonnet-5` and `claude-opus-5` and point them at the small, default and largest upstream models. `maxEffort` caps the effort levels the picker offers for that model; the client then sends reasoning controls as `output_config.effort` (plus `thinking` when it uses extended thinking). Anthropic-protocol providers receive them unchanged; for `protocol: "openai"` providers `anthropicToOpenAI` maps them to `reasoning_effort` (clamped to the route's `efforts`; vLLM's Qwen template rejects `medium`/`max` with HTTP 400, so its route lists only the accepted levels) and, only when `providers.<id>.chatTemplateKwargs: true` (vLLM/Qwen), `chat_template_kwargs.enable_thinking` (off only when neither effort nor thinking was requested). Request logs show `effort=` and `thinking=` for verification. `POST /v1/messages/count_tokens` is answered locally from a size-based estimate (`{ input_tokens }`) instead of being sent to a model: Claude Code calls it constantly for the context meter and compaction, and translating it into a full chat request floods the provider. Per-model reasoning and context lists live in `gateway/providers.json` on each route: `efforts` (`["low","medium","high","xhigh","max"]` or e.g. `["low","high"]` for a vLLM Qwen) is enforced by the gateway — a requested level outside the list is clamped to the next higher declared level (or the highest) before the request reaches the provider; `contexts` (e.g. `[262144, 524288, 1048576]` for Qwen, `[400000, 1000000]` for MiniMax) documents the real window and is exposed by `GET /v1/models` as `context_sizes`, `max_input_tokens`, `supports_1m`, `max_effort_level` and `anthropic_family_tier`. The Desktop managed schema itself has no per-model context or effort lists: the picker only offers the effort levels up to `maxEffort` and at most two context entries per model (`<name>` and `<name> 1M` via `supports1m`/`prefer1m`); arbitrary window sizes in the picker would need an app patch. See `PLAN.md` §3 for the full schema notes. To add a provider: add `providers.<id>` + `routes.<model>` in `gateway/providers.json`, add the key to `gateway/keys.env`, add the model to `inferenceModels`, re-run `scripts/apply-config.sh` and `build/assemble.sh`.
 
-**Model discovery, roles and per-model limits (template defaults).** With `modelDiscoveryEnabled: true` and no `inferenceModels`, the picker and the tier roles come from gateway `GET /v1/models`. Route metadata: `label`→`display_name`, `description`, `familyTier`→`anthropic_family_tier` (sonnet/opus/haiku), `isFamilyDefault`→`is_family_default`, `maxEffort`→`max_effort_level`, `efforts`→`effort_levels`, `contexts`→`max_input_tokens`/`context_sizes`, `supports1m`/`prefer1m`→`supports_1m`/`prefer_1m`. Roles: `haiku` = small/fast (`ANTHROPIC_DEFAULT_HAIKU_MODEL`), `opus` default = capable role, `sonnet` default = default model; `isFamilyDefault` chooses among models sharing a tier (example: sonnet — DeepSeek-Flash default + Grok 4.7 non-default; opus — MiniMax M4; haiku — Muse Glimmer 1.5). No `claude-*` route names are needed (`gateway-model-names` patch lifts the stock non-Anthropic filter). Per-model context: `guard/run.sh` exports `CLAUDE_LOCAL_MODEL_CONTEXT_MAP` from `contexts`; the `model-context-env` patch makes the app set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` for the selected model id (500000 → effectiveWindow 480000). Per-model reasoning: `efforts` becomes `effort_levels`; `discovery-model-fields`, `per-model-effort-options`, `effort-options-fallback` and `native-efforts-no-ultracode` make the UI show exactly the native list from config (no injected Ultracode). `anthropicToOpenAI` maps the chosen effort to `reasoning_effort`, clamped to route `efforts`; `chat_template_kwargs.enable_thinking` is sent only when `providers.<id>.chatTemplateKwargs: true` (vLLM/Qwen-style templates).
+**Model discovery, roles and per-model limits (template defaults).** With `modelDiscoveryEnabled: true` and no `inferenceModels`, the picker and tier roles come from gateway `GET /v1/models`. `roles.tiers` is the single source of truth: each tier (`opus`/`sonnet`/`haiku`/`fable`/`mythos`) is an ordered chain of route ids (e.g. `sonnet: [deepseek-flash, grok-4.7]`, `opus: [minimax-m4]`, `haiku: [muse-glimmer-1.5-fp8]`). `/v1/models` sets `anthropic_family_tier` from chain membership and `is_family_default` on the first statically available chain entry (providers with `enabled: false`, invalid baseUrl, or missing `apiKeyEnv` when `keyOptional` is not true are skipped; if none is available the first id stays as sentinel for role fallback). `policies.explicitModel: strict` makes an explicit model a contract: unknown ids return `no route` (no default fallback) and upstream errors pass through unchanged. `policies.roleOnUnavailable: session` handles role-default requests (titles, background helpers, Explore/statusline subagents): when the role model is statically unavailable or fails before any response bytes are streamed, the gateway forwards to the session model remembered from `x-claude-code-session-id` seen on main-loop requests (tools present, no `x-claude-code-agent-id`); explicit non-role models never fall back. Config validation rejects unknown role routes, duplicate tier membership, conflicting route `tier`/`familyTier`, and invalid policy values; a bad reload logs `CFG-ERR` and keeps the last good config. Per-model metadata stays on the route: `label`→`display_name`, `description`, `maxEffort`→`max_effort_level`, `efforts`→`effort_levels`, `contexts`→`max_input_tokens`/`context_sizes`, `supports1m`/`prefer1m`→`supports_1m`/`prefer_1m`; per-model context and reasoning UI use the gateway/Desktop patches above.
 
 ## 6.1 Local auto mode classifier (optional but recommended)
 

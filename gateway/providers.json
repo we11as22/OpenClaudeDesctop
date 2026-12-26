@@ -24,7 +24,8 @@
       "baseUrl": "http://10.148.80.7:30014/v1",
       "protocol": "openai",
       "apiKeyEnv": "ALFA_API_KEY",
-      "blockedCountries": []
+      "blockedCountries": [],
+      "keyOptional": true
     },
     "grok": {
       "displayName": "Grok (xAI)",
@@ -41,13 +42,29 @@
       ]
     }
   },
+  "roles": {
+    "tiers": {
+      "opus": [
+        "minimax-m4"
+      ],
+      "sonnet": [
+        "deepseek-flash",
+        "grok-4.7"
+      ],
+      "haiku": [
+        "muse-glimmer-1.5-fp8"
+      ]
+    }
+  },
+  "policies": {
+    "explicitModel": "strict",
+    "roleOnUnavailable": "session"
+  },
   "routes": {
     "deepseek-flash": {
       "provider": "minimax",
       "upstreamModel": "DeepSeek-Flash",
       "label": "DeepSeek-Flash",
-      "familyTier": "sonnet",
-      "isFamilyDefault": true,
       "efforts": [
         "low",
         "medium",
@@ -67,8 +84,6 @@
       "provider": "minimax",
       "upstreamModel": "MiniMax-M4",
       "label": "MiniMax M4",
-      "familyTier": "opus",
-      "isFamilyDefault": true,
       "efforts": [
         "low",
         "medium",
@@ -89,8 +104,6 @@
       "upstreamModel": "muse-glimmer-1.5-fp8",
       "label": "Muse Glimmer 1.5",
       "description": "1M context window",
-      "familyTier": "haiku",
-      "isFamilyDefault": true,
       "supports1m": true,
       "prefer1m": true,
       "maxEffort": "xhigh",
@@ -118,7 +131,6 @@
       "contexts": [
         500000
       ],
-      "familyTier": "sonnet",
       "description": "500k context window"
     }
   }

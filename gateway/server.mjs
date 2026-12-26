@@ -44,6 +44,8 @@ const BUILTIN_CONFIG = {
   geo: { endpoint: 'https://ipinfo.io/json', cacheTtlSec: 300, timeoutMs: 4000 },
   defaultRoute: 'claude-sonnet-5',
   providers: { minimax: { displayName: 'MiniMax', baseUrl: 'https://api.minimax.io/anthropic', apiKeyEnv: 'MINIMAX_API_KEY', blockedCountries: [] } },
+  roles: { tiers: { sonnet: ['claude-sonnet-5'] } },
+  policies: { explicitModel: 'strict', roleOnUnavailable: 'session' },
   routes: { 'claude-sonnet-5': { provider: 'minimax', upstreamModel: 'MiniMax-M4' } },
 };
 
@@ -57,6 +59,8 @@ function normalizeConfig(raw) {
     p.baseUrl = String(p.baseUrl || '').replace(/\/+$/, '');
     p.blockedCountries = (Array.isArray(p.blockedCountries) ? p.blockedCountries : []).map((c) => String(c).trim().toUpperCase()).filter(Boolean);
     p.protocol = String(p.protocol || 'anthropic').toLowerCase() === 'openai' ? 'openai' : 'anthropic';
+    p.enabled = p.enabled !== false;
+    p.keyOptional = p.keyOptional === true;
   }
   const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
   for (const [id, r] of Object.entries(cfg.routes)) {
@@ -66,11 +70,105 @@ function normalizeConfig(raw) {
     r.efforts = Array.isArray(r.efforts) ? r.efforts.map((x) => String(x).trim().toLowerCase()).filter((x) => EFFORT_ORDER.includes(x)).sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b)) : [];
     r.contexts = Array.isArray(r.contexts) ? r.contexts.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b) : [];
   }
+  cfg.roles = cfg.roles && typeof cfg.roles === 'object' && !Array.isArray(cfg.roles) ? cfg.roles : {};
+  cfg.roles.tiers = cfg.roles.tiers && typeof cfg.roles.tiers === 'object' && !Array.isArray(cfg.roles.tiers) ? cfg.roles.tiers : {};
+  for (const [tier, list] of Object.entries(cfg.roles.tiers)) {
+    if (!Array.isArray(list)) throw new Error('roles.tiers.' + tier + ': expected an array of model ids');
+    cfg.roles.tiers[tier] = list.map((x) => String(x || '').trim()).filter(Boolean);
+  }
+  cfg.policies = cfg.policies && typeof cfg.policies === 'object' && !Array.isArray(cfg.policies) ? { ...cfg.policies } : {};
+  if (cfg.policies.explicitModel === undefined) cfg.policies.explicitModel = 'strict';
+  if (cfg.policies.roleOnUnavailable === undefined) cfg.policies.roleOnUnavailable = 'session';
+  validateConfig(cfg);
   if (!cfg.defaultRoute || !cfg.routes[cfg.defaultRoute]) {
-    cfg.defaultRoute = cfg.routes['claude-sonnet-5'] ? 'claude-sonnet-5' : (Object.keys(cfg.routes)[0] || 'claude-sonnet-5');
+    const roleFirst = Object.values(cfg.roles.tiers).flat().find((id) => cfg.routes[id]);
+    cfg.defaultRoute = roleFirst || (cfg.routes['claude-sonnet-5'] ? 'claude-sonnet-5' : (Object.keys(cfg.routes)[0] || 'claude-sonnet-5'));
   }
   return cfg;
 }
+
+const ALLOWED_ROLE_TIERS = ['opus', 'sonnet', 'haiku', 'fable', 'mythos'];
+
+function validateConfig(cfg) {
+  const errors = [];
+  const tiers = cfg.roles && cfg.roles.tiers && typeof cfg.roles.tiers === 'object' ? cfg.roles.tiers : {};
+  const entries = Object.entries(tiers);
+  if (!entries.length) errors.push('roles.tiers: at least one tier chain is required');
+  const owner = new Map();
+  for (const [tier, list] of entries) {
+    if (!ALLOWED_ROLE_TIERS.includes(tier)) errors.push('roles.tiers: unknown tier "' + tier + '" (allowed: ' + ALLOWED_ROLE_TIERS.join(', ') + ')');
+    if (!Array.isArray(list) || list.length === 0) { errors.push('roles.tiers.' + tier + ': must be a non-empty array'); continue; }
+    for (const id of list) {
+      if (!cfg.routes[id]) errors.push('roles.tiers.' + tier + ': unknown route "' + id + '"');
+      if (owner.has(id) && owner.get(id) !== tier) errors.push('roles.tiers: route "' + id + '" appears in both ' + owner.get(id) + ' and ' + tier);
+      else owner.set(id, tier);
+    }
+  }
+  for (const [id, r] of Object.entries(cfg.routes)) {
+    const rt = r.tier !== undefined ? r.tier : r.familyTier;
+    if (rt === undefined || rt === null || rt === '') continue;
+    if (!ALLOWED_ROLE_TIERS.includes(String(rt))) errors.push('routes.' + id + ': unknown tier "' + rt + '"');
+    if (!owner.has(id)) errors.push('routes.' + id + ': tier "' + rt + '" is not listed in roles.tiers.' + rt);
+    else if (owner.get(id) !== String(rt)) errors.push('routes.' + id + ': tier "' + rt + '" conflicts with roles.tiers.' + owner.get(id));
+  }
+  const pol = cfg.policies || {};
+  if (!['strict', 'default-fallback'].includes(pol.explicitModel)) errors.push('policies.explicitModel: expected "strict" or "default-fallback"');
+  if (!['session', 'error', 'skip'].includes(pol.roleOnUnavailable)) errors.push('policies.roleOnUnavailable: expected "session", "error" or "skip"');
+  if (errors.length) throw new Error('config validation failed: ' + errors.join('; '));
+}
+
+function bareModelId(model) {
+  return typeof model === 'string' ? model.replace(/\[1m\]\s*$/i, '').trim() : '';
+}
+
+function tierOfRoute(cfg, id) {
+  const bare = bareModelId(id);
+  for (const [tier, list] of Object.entries((cfg.roles && cfg.roles.tiers) || {})) {
+    if (list.some((x) => x === id || bareModelId(x) === bare)) return tier;
+  }
+  return '';
+}
+
+function providerAvailable(provider, keys) {
+  if (!provider) return { ok: false, reason: 'unknown provider' };
+  if (provider.enabled === false) return { ok: false, reason: 'provider disabled' };
+  const baseUrl = String(provider.baseUrl || '').trim();
+  if (!/^https?:\/\//i.test(baseUrl) || /YOUR-GPU-SERVER/i.test(baseUrl)) return { ok: false, reason: 'baseUrl not configured' };
+  if (provider.apiKeyEnv && provider.keyOptional !== true) {
+    const key = keys && keys[provider.apiKeyEnv] ? String(keys[provider.apiKeyEnv]) : '';
+    if (!key) return { ok: false, reason: provider.apiKeyEnv + ' missing in keys.env' };
+  }
+  return { ok: true, reason: '' };
+}
+
+function routeAvailable(cfg, route, keys) {
+  return providerAvailable(route ? cfg.providers[route.provider] : null, keys);
+}
+
+function roleDefaults(cfg, keys) {
+  const defaults = {};
+  const available = {};
+  for (const [tier, list] of Object.entries((cfg.roles && cfg.roles.tiers) || {})) {
+    let firstId = '';
+    let firstAvailableId = '';
+    for (const id of list) {
+      const r = cfg.routes[id];
+      if (!r) continue;
+      if (!firstId) firstId = id;
+      if (!firstAvailableId && routeAvailable(cfg, r, keys).ok) firstAvailableId = id;
+    }
+    defaults[tier] = firstAvailableId || firstId;
+    available[tier] = !!firstAvailableId;
+  }
+  return { defaults, available };
+}
+
+function roleFallbackStatus(status) {
+  return status === 401 || status === 403 || status === 404 || status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
+const sessionModels = new Map();
+let lastMainModel = '';
 
 let cfgCache = { mtimeMs: -1, cfg: null };
 function getConfig() {
@@ -79,19 +177,19 @@ function getConfig() {
   if (cfgCache.cfg && mtimeMs === cfgCache.mtimeMs && mtimeMs !== 0) return cfgCache.cfg;
   let cfg, source = 'file';
   if (!mtimeMs) {
-    cfg = structuredClone(BUILTIN_CONFIG); source = 'builtin(no providers.json)';
+    cfg = normalizeConfig(structuredClone(BUILTIN_CONFIG)); source = 'builtin(no providers.json)';
   } else {
     try { cfg = normalizeConfig(JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'))); }
     catch (e) {
       log('CFG-ERR', CONFIG_FILE, short(e));
       if (cfgCache.cfg) return cfgCache.cfg; // keep last good config
-      cfg = structuredClone(BUILTIN_CONFIG); source = 'builtin(bad providers.json)';
+      cfg = normalizeConfig(structuredClone(BUILTIN_CONFIG)); source = 'builtin(bad providers.json)';
     }
   }
   // env overrides kept from the pre-routing gateway (MiniMax only)
   if (process.env.MINIMAX_ANTHROPIC_BASE && cfg.providers.minimax) cfg.providers.minimax.baseUrl = process.env.MINIMAX_ANTHROPIC_BASE.replace(/\/+$/, '');
   if (process.env.MINIMAX_MODEL) for (const r of Object.values(cfg.routes)) if (r.provider === 'minimax') r.upstreamModel = process.env.MINIMAX_MODEL;
-  if (!cfgCache.cfg || cfgCache.mtimeMs !== mtimeMs) log('CFG', 'loaded routes=[' + Object.values(cfg.routes).map((r) => r.id + '->' + r.provider + '/' + r.upstreamModel).join(', ') + '] default=' + cfg.defaultRoute + ' source=' + source);
+  if (!cfgCache.cfg || cfgCache.mtimeMs !== mtimeMs) log('CFG', 'loaded routes=[' + Object.values(cfg.routes).map((r) => r.id + '->' + r.provider + '/' + r.upstreamModel).join(', ') + '] default=' + cfg.defaultRoute + ' roles=' + JSON.stringify(cfg.roles.tiers) + ' policies=' + JSON.stringify(cfg.policies) + ' source=' + source);
   cfgCache = { mtimeMs, cfg };
   return cfg;
 }
@@ -106,8 +204,11 @@ function resolveRoute(cfg, model) {
     const hit = Object.keys(cfg.routes).find((k) => k.toLowerCase() === lc);
     if (hit) return { routeId: hit, route: cfg.routes[hit], fallback: false };
   }
-  const id = cfg.defaultRoute;
-  return { routeId: id, route: cfg.routes[id] || null, fallback: true };
+  if (cfg.policies && cfg.policies.explicitModel === 'default-fallback') {
+    const id = cfg.defaultRoute;
+    return { routeId: id, route: cfg.routes[id] || null, fallback: true };
+  }
+  return { routeId: typeof model === 'string' ? model : '', route: null, fallback: false };
 }
 
 // ---------- GEO GUARD ----------
@@ -339,10 +440,15 @@ function sseWrite(res, event, data) {
   res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
 }
 
-async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts }) {
+async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false }) {
   if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=openai'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
-  // API key is optional for OpenAI-protocol providers: alfa (self-hosted vLLM) needs no auth at all.
+  // API key can be optional for OpenAI-protocol providers (self-hosted vLLM: keyOptional:true); others require it.
   const key = provider.apiKeyEnv ? (keys[provider.apiKeyEnv] || '') : '';
+  if (provider.apiKeyEnv && provider.keyOptional !== true && !key) {
+    log('ERR', 'missing key', 'provider=' + providerId, 'env=' + provider.apiKeyEnv);
+    if (roleRetry) return { retry: true, status: 500, reason: provider.apiKeyEnv + ' missing in keys.env' };
+    return json(res, 500, errBody('api_error', provider.apiKeyEnv + ' missing in keys.env'));
+  }
   const oaReq = anthropicToOpenAI(jsonBody, upstreamModel, routeEfforts, { chatTemplateKwargs: provider.chatTemplateKwargs === true });
   const stream = !!oaReq.stream;
   const headers = { 'content-type': 'application/json', accept: stream ? 'text/event-stream' : 'application/json' };
@@ -354,6 +460,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => '');
       log('UPERR', upstream.status, errText.slice(0, 400));
+      if (roleRetry && roleFallbackStatus(upstream.status)) return { retry: true, status: upstream.status, reason: 'HTTP ' + upstream.status };
       let msg = errText.slice(0, 800);
       try { const ej = JSON.parse(errText); msg = (ej.error && (ej.error.message || ej.error)) || msg; } catch {}
       return json(res, upstream.status, errBody('api_error', 'upstream ' + providerId + ': ' + (typeof msg === 'string' ? msg : JSON.stringify(msg))));
@@ -486,8 +593,59 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
     log('DONE', 200, 'provider=' + providerId, 'proto=openai', 'stream', 'stop=' + stopReason, 'in=' + u.input_tokens, 'out=' + u.output_tokens, 'tool_use=' + (hasTool ? tools.size : 0));
   } catch (e) {
     log('ERR', short(e, 300), 'provider=' + providerId, 'proto=openai');
+    if (roleRetry && !res.headersSent) return { retry: true, status: 502, reason: short(e, 120) };
     if (!res.headersSent) json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e))); else try { res.end(); } catch {}
   }
+  return { ok: true };
+}
+
+async function handleAnthropic({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, body, originalEffort, reqHeaders, roleRetry = false }) {
+  const key = keys[provider.apiKeyEnv || ''] || '';
+  if (!key) {
+    log('ERR', 'missing key', 'provider=' + providerId, 'env=' + (provider.apiKeyEnv || '?'));
+    if (roleRetry) return { retry: true, status: 500, reason: 'missing key' };
+    return json(res, 500, errBody('api_error', (provider.apiKeyEnv || 'API key') + ' missing in keys.env'));
+  }
+  let upBody = body;
+  if (jsonBody) {
+    const jb = { ...jsonBody, model: upstreamModel };
+    if (routeEfforts.length) {
+      const requested = originalEffort || '';
+      const clamped = requested ? clampEffort(requested, routeEfforts) : '';
+      const target = clamped || requested;
+      if (target) {
+        if (jb.output_config && typeof jb.output_config === 'object' && typeof jb.output_config.effort === 'string') jb.output_config = { ...jb.output_config, effort: target };
+        if (typeof jb.reasoning_effort === 'string') jb.reasoning_effort = target;
+      }
+    }
+    upBody = JSON.stringify(jb);
+  }
+  const headers = { 'content-type': 'application/json', 'authorization': 'Bearer ' + key, 'x-api-key': key, 'anthropic-version': (reqHeaders && reqHeaders['anthropic-version']) || '2023-06-01' };
+  if (reqHeaders && reqHeaders['anthropic-beta']) headers['anthropic-beta'] = reqHeaders['anthropic-beta'];
+  if (reqHeaders && reqHeaders['accept']) headers['accept'] = reqHeaders['accept'];
+  let upstream;
+  try {
+    upstream = await fetch(provider.baseUrl + '/v1/messages', { method: 'POST', headers, body: upBody });
+  } catch (e) {
+    log('ERR', short(e, 300), 'provider=' + providerId);
+    if (roleRetry) return { retry: true, status: 502, reason: 'fetch failed' };
+    if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e)));
+    try { res.end(); } catch {}
+    return { ok: false };
+  }
+  log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId);
+  if (!upstream.ok) {
+    const errText = await upstream.text().catch(() => '');
+    log('UPERR', upstream.status, errText.slice(0, 400));
+    if (roleRetry && roleFallbackStatus(upstream.status)) return { retry: true, status: upstream.status, reason: 'HTTP ' + upstream.status };
+    res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json' });
+    return res.end(errText);
+  }
+  res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json', 'cache-control': 'no-cache' });
+  if (upstream.body) { for await (const chunk of upstream.body) { res.write(chunk); } }
+  res.end();
+  log('DONE', upstream.status, 'provider=' + providerId);
+  return { ok: true };
 }
 
 // ---------- LOCAL AUTO-MODE CLASSIFIER ADAPTER (Decider Flash + dark-arbor + deterministic rules) ----------
@@ -778,12 +936,14 @@ async function handle(req, res) {
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' }); return res.end(); }
   if (req.method === 'GET' && /\/v1\/models/.test(url.pathname)) {
     const cfg = getConfig();
+    const k = keys();
+    const roleInfo = roleDefaults(cfg, k);
     const data = Object.values(cfg.routes).filter((r) => r.hidden !== true).map((r) => {
       const p = cfg.providers[r.provider] || {};
       const label = p.displayName || r.provider;
       const displayName = r.label || (r.provider === 'minimax' ? 'MiniMax ' + r.upstreamModel : (String(r.upstreamModel).toLowerCase().startsWith(String(label).toLowerCase()) ? r.upstreamModel : label + ' ' + r.upstreamModel));
       const maxCtx = r.contexts.length ? r.contexts[r.contexts.length - 1] : undefined;
-      const family = r.familyTier || ((String(r.id).match(/^claude-(opus|sonnet|haiku|fable|mythos)/) || [])[1]);
+      const family = tierOfRoute(cfg, r.id);
       const maxEffort = r.maxEffort || (r.efforts.length ? r.efforts[r.efforts.length - 1] : undefined);
       return {
         id: r.id, type: 'model', display_name: displayName,
@@ -792,14 +952,14 @@ async function handle(req, res) {
         ...(maxEffort && { max_effort_level: maxEffort }),
         ...(r.efforts.length && { effort_levels: r.efforts }),
         ...(family && { anthropic_family_tier: family }),
-        ...(r.isFamilyDefault === true && { is_family_default: true }),
+        ...(family && roleInfo.defaults[family] === r.id && (roleInfo.available[family] || cfg.policies.roleOnUnavailable !== 'skip') && { is_family_default: true }),
         ...(r.prefer1m === true && { prefer_1m: true }),
         ...(r.behavesAs && { behaves_as: r.behavesAs }),
         ...(r.notClaude === true && { not_claude: true }),
         ...(r.contexts.length && { context_sizes: r.contexts }),
       };
     });
-    log('MODELS', 'served', 'n=' + data.length);
+    log('MODELS', 'served', 'n=' + data.length, 'roles=' + Object.entries(roleInfo.defaults).map(([t, id]) => t + ':' + id + (roleInfo.available[t] ? '' : '(unavailable)')).join(','));
     return json(res, 200, { data, has_more: false });
   }
   // Token counting must never reach a model: the CLI calls it repeatedly (context meter, compaction, titles).
@@ -832,14 +992,64 @@ async function handle(req, res) {
       const isGuardReq = req.method === 'POST' && /\/v1\/messages/.test(url.pathname) && !!gpol && (/\/evaluate_safeguards\b/.test(url.pathname) || /security monitor for autonomous AI coding agents/i.test(sysJoin));
       if (isGuardReq) return handleGuardClassifier({ res, jsonBody, reqModel: reqModel || guardModel, sysText: sysJoin });
     }
-    const { routeId, route, fallback } = resolveRoute(cfg, reqModel);
-    const providerId = route ? route.provider : '';
-    const provider = cfg.providers[providerId];
+    const originalEffort = jsonBody ? effortOf(jsonBody) : '';
+    const sidHeader = String(req.headers['x-claude-code-session-id'] || '').trim();
+    const agentHeader = String(req.headers['x-claude-code-agent-id'] || '').trim();
+    const mainToolCount = jsonBody && Array.isArray(jsonBody.tools) ? jsonBody.tools.length : 0;
+    if (!agentHeader && mainToolCount > 0 && reqModel) {
+      const baseReq = bareModelId(reqModel);
+      if (sidHeader) {
+        if (sessionModels.get(sidHeader) !== baseReq) {
+          sessionModels.set(sidHeader, baseReq);
+          log('SESSION', 'model', 'sid=' + sidHeader.slice(0, 8), baseReq);
+          if (sessionModels.size > 500) sessionModels.delete(sessionModels.keys().next().value);
+        }
+      } else if (lastMainModel !== baseReq) {
+        lastMainModel = baseReq;
+        log('SESSION', 'model', '(no-sid)', baseReq);
+      }
+    }
+    let { routeId, route, fallback } = resolveRoute(cfg, reqModel);
+    let providerId = route ? route.provider : '';
+    let provider = cfg.providers[providerId];
     if (!route || !provider) {
-      log('ROUTE-ERR', 'model=' + (reqModel || '?'), 'route=' + routeId, 'provider=' + (providerId || '?') + ' (not defined in providers.json)');
+      log('ROUTE-ERR', 'model=' + (reqModel || '?'), 'route=' + routeId, 'provider=' + (providerId || '?') + ' (not defined in providers.json; explicitModel=' + ((cfg.policies && cfg.policies.explicitModel) || 'strict') + ')');
       return json(res, 500, errBody('api_error', 'gateway route error: ' + (route ? 'unknown provider "' + providerId + '"' : 'no route') + ' for model "' + reqModel + '"'));
     }
-    const upstreamModel = route.upstreamModel;
+    let upstreamModel = route.upstreamModel;
+    let roleFallback = null;
+    const policy = cfg.policies || {};
+    const baseReqModel = bareModelId(reqModel);
+    const reqTier = tierOfRoute(cfg, routeId);
+    if (reqTier) {
+      const rd = roleDefaults(cfg, k);
+      const isRoleDefault = !!rd.defaults[reqTier] && bareModelId(rd.defaults[reqTier]) === baseReqModel;
+      if (isRoleDefault) {
+        const av = routeAvailable(cfg, route, k);
+        if (!av.ok) {
+          const sessModel = (sidHeader && sessionModels.get(sidHeader)) || lastMainModel;
+          const alt = sessModel ? resolveRoute(cfg, sessModel) : { route: null };
+          const altProv = alt.route ? cfg.providers[alt.route.provider] : null;
+          const altAvail = alt.route && altProv ? routeAvailable(cfg, alt.route, k) : { ok: false };
+          if (policy.roleOnUnavailable === 'session' && alt.route && altProv && altAvail.ok && bareModelId(alt.routeId) !== baseReqModel) {
+            log('ROLE-FALLBACK', 'static', 'tier=' + reqTier, 'from=' + routeId + '(' + av.reason + ')', 'to=session:' + alt.routeId);
+            routeId = alt.routeId; route = alt.route; providerId = route.provider; provider = altProv; upstreamModel = route.upstreamModel; fallback = false;
+          } else {
+            log('ROLE-UNAVAILABLE', 'tier=' + reqTier, 'model=' + routeId, 'reason=' + av.reason, 'policy=' + policy.roleOnUnavailable);
+            return json(res, 503, errBody('api_error', 'role model "' + routeId + '" (' + reqTier + ') unavailable: ' + av.reason));
+          }
+        } else if (policy.roleOnUnavailable === 'session') {
+          const sessModel = (sidHeader && sessionModels.get(sidHeader)) || lastMainModel;
+          if (sessModel && bareModelId(sessModel) !== baseReqModel) {
+            const alt = resolveRoute(cfg, sessModel);
+            const altProv = alt.route ? cfg.providers[alt.route.provider] : null;
+            if (alt.route && altProv && alt.route.id !== routeId && routeAvailable(cfg, alt.route, k).ok) {
+              roleFallback = { routeId: alt.routeId, route: alt.route, providerId: alt.route.provider, provider: altProv, upstreamModel: alt.route.upstreamModel, tier: reqTier };
+            }
+          }
+        }
+      }
+    }
     // Placeholder/unconfigured provider (e.g. "qwen" before its baseUrl is known): clear 503 instead of a crash or opaque 502.
     const baseUrl = String(provider.baseUrl || '').trim();
     if (!/^https?:\/\//i.test(baseUrl) || /YOUR-GPU-SERVER/i.test(baseUrl)) {
@@ -873,36 +1083,23 @@ async function handle(req, res) {
       log('DENY', geo.status, geo.type, 'provider=' + providerId, 'model=' + (reqModel || '?'), 'route=' + routeId, 'geo=' + geo.state);
       return json(res, geo.status, errBody(geo.type, geo.message));
     }
-
-    // OpenAI-protocol providers (e.g. alfa / self-hosted vLLM): translate Anthropic Messages <-> OpenAI Chat Completions.
-    if (provider.protocol === 'openai') {
-      return handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: route.efforts });
-    }
-    const key = k[provider.apiKeyEnv || ''] || '';
-    if (!key) {
-      log('ERR', 'missing key', 'provider=' + providerId, 'env=' + (provider.apiKeyEnv || '?'));
-      return json(res, 500, errBody('api_error', (provider.apiKeyEnv || 'API key') + ' missing in keys.env'));
-    }
-    const headers = { 'content-type': 'application/json', 'authorization': 'Bearer ' + key, 'x-api-key': key, 'anthropic-version': req.headers['anthropic-version'] || '2023-06-01' };
-    if (req.headers['anthropic-beta']) headers['anthropic-beta'] = req.headers['anthropic-beta'];
-    if (req.headers['accept']) headers['accept'] = req.headers['accept'];
-    try {
-      const upstream = await fetch(provider.baseUrl + '/v1/messages', { method: 'POST', headers, body: upBody });
-      log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId);
-      if (!upstream.ok) {
-        const errText = await upstream.text().catch(() => '');
-        log('UPERR', upstream.status, errText.slice(0, 400));
-        res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json' });
-        return res.end(errText);
+    const dispatch = (a, roleRetry) => (a.provider.protocol === 'openai'
+      ? handleOpenAI({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry })
+      : handleAnthropic({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, body, originalEffort, reqHeaders: req.headers, roleRetry }));
+    const active = { routeId, route, providerId, provider, upstreamModel };
+    let outcome = await dispatch(active, !!roleFallback);
+    if (outcome && outcome.retry && roleFallback && !res.headersSent) {
+      const fb = roleFallback;
+      log('ROLE-FALLBACK', 'runtime', 'tier=' + fb.tier, 'from=' + routeId + ' (' + (outcome.reason || outcome.status) + ')', 'to=session:' + fb.routeId);
+      const geo2 = await geoDecision(cfg, fb.providerId, fb.provider, { reqModel, upstreamModel: fb.upstreamModel, routeId: fb.routeId, fallback: false });
+      if (!geo2.allowed) {
+        log('DENY', geo2.status, geo2.type, 'provider=' + fb.providerId, 'model=' + (reqModel || '?'), 'route=' + fb.routeId, 'geo=' + geo2.state);
+        return json(res, geo2.status, errBody(geo2.type, geo2.message));
       }
-      // pass through stream or JSON
-      res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json', 'cache-control': 'no-cache' });
-      if (upstream.body) { for await (const chunk of upstream.body) { res.write(chunk); } }
-      res.end();
-      log('DONE', upstream.status, 'provider=' + providerId);
-    } catch (e) {
-      log('ERR', short(e, 300));
-      if (!res.headersSent) json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e))); else try { res.end(); } catch {}
+      outcome = await dispatch(fb, false);
+    }
+    if (outcome && outcome.retry) {
+      return json(res, outcome.status || 502, errBody('api_error', 'upstream unavailable: ' + (outcome.reason || 'error')));
     }
     return;
   }
