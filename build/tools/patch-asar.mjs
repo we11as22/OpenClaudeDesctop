@@ -63,6 +63,41 @@ const PATCHES = [
     find: 'function Yx(e){return Ux(e)?{ok:!0}:{ok:!1,reason:"expected a gateway model route referencing an Anthropic model (e.g. claude-sonnet-5, anthropic/claude-*). Name routes to match the underlying model."}}',
     replaced: 'function Yx(e){return{ok:!0}}',
   },
+  {
+    file: 'main',
+    id: 'model-context-env',
+    what: 'per-model context window: ABa() falls back to CLAUDE_LOCAL_MODEL_CONTEXT_MAP (JSON id->tokens) exported by guard/run.sh from gateway/providers.json',
+    find: String.raw`function ABa(...e){let t=wp()?.contextWindowByModel;if(t)for(let n of e){if(!n)continue;let e=t[n]??t[n.replace(/\[.*\]$/,"")];if(typeof e=="number"&&Number.isSafeInteger(e)&&e>0)return e}}`,
+    replaced: String.raw`function ABa(...e){let t=wp()?.contextWindowByModel;if(t)for(let n of e){if(!n)continue;let e=t[n]??t[n.replace(/\[.*\]$/,"")];if(typeof e=="number"&&Number.isSafeInteger(e)&&e>0)return e}let m;try{m=JSON.parse(process.env.CLAUDE_LOCAL_MODEL_CONTEXT_MAP||"{}")}catch(_e){}if(m)for(let n of e){if(!n)continue;let r=m[n]??m[n.replace(/\[.*\]$/,"")];if(typeof r=="number"&&Number.isSafeInteger(r)&&r>0){console.error("[oap] model-context "+n+"="+r);return r}}}`,
+  },
+  {
+    file: 'main',
+    id: 'discovery-model-fields',
+    what: 'gateway /v1/models discovery: map max_effort_level, prefer_1m and effort_levels into the model option (native effort list per model)',
+    find: String.raw`let n=Api(e.anthropic_family_tier);return[{...Mpi(t.id,e,s(e.supports_1m,e.max_input_tokens)),name:kpi(e.display_name,t.label),...n&&e.is_family_default===!0&&{isFamilyDefault:!0}}]}`,
+    replaced: String.raw`let n=Api(e.anthropic_family_tier),i=jpi(e.max_effort_level);return[{...Mpi(t.id,e,s(e.supports_1m,e.max_input_tokens)),name:kpi(e.display_name,t.label),...n&&e.is_family_default===!0&&{isFamilyDefault:!0},...i&&{maxEffort:i},...e.prefer_1m&&{prefer1m:!0},...Array.isArray(e.effort_levels)&&{effortLevels:e.effort_levels.map(x=>String(x).toLowerCase())}}]}`,
+  },
+  {
+    file: 'main',
+    id: 'effort-options-fallback',
+    what: 'effort menu for gateway model ids unknown to the static Claude table: Nls() falls back to low/medium/high/xhigh/max (Mls then clamps by the model maxEffort)',
+    find: String.raw`function Nls(e){let t=sN(e),n=xls[t]??(Sls.test(t)?bls:void 0);if(!n)return;let r=Els(n),i=Dls(n);if(r||i)return{...r?{effort_options:r,description:Cls()}:{},...i?{mode_options:i}:{}}}`,
+    replaced: String.raw`function Nls(e){let t=sN(e),n=xls[t]??(Sls.test(t)?bls:void 0)??{effortLevels:["low","medium","high","xhigh","max"],recommended:"high",modes:["auto"]};if(!n)return;let r=Els(n),i=Dls(n);if(r||i)return{...r?{effort_options:r,description:Cls()}:{},...i?{mode_options:i}:{}}}`,
+  },
+  {
+    file: 'main',
+    id: 'per-model-effort-options',
+    what: 'use the effort list declared by the gateway for this model (model.effortLevels) instead of the generic fallback',
+    find: String.raw`function Fds(e,t,n){let r=n.hybridModelSelector?.[e]?.[sN(t)]?.thinking,i=n.modelCatalog?.[e],a=!r&&i?fus(t,i,n.provider)?.thinking:void 0;return r??a??Nls(t)}`,
+    replaced: String.raw`function Fds(e,t,n){let r=n.hybridModelSelector?.[e]?.[sN(t)]?.thinking,i=n.modelCatalog?.[e],a=!r&&i?fus(t,i,n.provider)?.thinking:void 0;if(r??a)return r??a;let m=(n.models??[]).find(x=>x&&x.effortLevels&&x.effortLevels.length&&sN(x.id.replace(/\[1m\]$/i,""))===sN(String(t).replace(/\[1m\]$/i,"")));if(m){let o=Els({effortLevels:m.effortLevels,recommended:m.effortLevels.includes("high")?"high":void 0});if(o)return{effort_options:o,description:Cls()}}return Nls(t)}`,
+  },
+  {
+    file: 'main',
+    id: 'native-efforts-no-ultracode',
+    what: 'models with an explicit native effortLevels list (gateway models) do not get the injected Ultracode option',
+    find: String.raw`_=TY(t,a.id,e),v={id:a.id,name:p,description:g,thinking:r?Als(_):_,`,
+    replaced: String.raw`_=TY(t,a.id,e),v={id:a.id,name:p,description:g,thinking:r&&!(a.effortLevels?.length)?Als(_):_,`,
+  },
 ];
 
 const missing = Object.entries(files).filter(([, f]) => !fs.existsSync(f));
@@ -105,7 +140,7 @@ if (changedAny) {
       console.log('patch-asar: wrote ' + files[key]);
     }
   }
-  console.log('patch-asar: NOTE — delete build/asar-src-app/compile-cache/managedConfigSchemas.js.arm64.jsc (or the whole compile-cache/ folder) before repacking, so the stale V8 bytecode cache cannot shadow the patched JS.');
+  console.log('patch-asar: NOTE — delete build/asar-src-app/compile-cache/managedConfigSchemas.js.arm64.jsc and build/asar-src-app/compile-cache/index.chunk-hq0lnea9.js.arm64.jsc (or the whole compile-cache/ folder) before repacking, so the stale V8 bytecode cache cannot shadow the patched JS.');
 } else {
   console.log('patch-asar: bundle already patched (no changes)');
 }

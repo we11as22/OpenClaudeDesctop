@@ -68,6 +68,23 @@ export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
 
 mkdir -p "$(dirname "$APP_LOG")" 2>/dev/null
 
+# --- per-model context windows for the Desktop patch (ABa / CLAUDE_CODE_MAX_CONTEXT_TOKENS) ---
+# The Electron main process reads this map and sets CLAUDE_CODE_MAX_CONTEXT_TOKENS for the selected model,
+# so arbitrary gateway model ids (grok-4.7 500k, qwen4 1M, ...) get their real window without claude-* names.
+if [ -f "$BASE/gateway/providers.json" ] && command -v node >/dev/null 2>&1; then
+  CLAUDE_LOCAL_MODEL_CONTEXT_MAP="$(node -e '
+const fs = require("fs");
+const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const m = {};
+for (const [id, r] of Object.entries(c.routes || {})) {
+  const cs = (r.contexts || []).map(Number).filter(x => Number.isFinite(x) && x > 0);
+  if (cs.length) m[id] = Math.max(...cs);
+}
+process.stdout.write(JSON.stringify(m));
+' "$BASE/gateway/providers.json")"
+  export CLAUDE_LOCAL_MODEL_CONTEXT_MAP
+fi
+
 # --- launch the app behind the guard; args are forwarded, stderr is appended to the log ---
 exec "$APP" \
   "--proxy-server=${GUARD_URL}" \

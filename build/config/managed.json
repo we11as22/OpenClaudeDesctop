@@ -7,38 +7,8 @@
   "inferenceCredentialKind": "static",
   "inferenceGatewayApiKey": "YOUR_LOCAL_GATEWAY_KEY",
   "inferenceGatewayAuthScheme": "bearer",
-  "inferenceModels": [
-    {
-      "name": "claude-sonnet-5",
-      "labelOverride": "MiniMax M4",
-      "maxEffort": "max",
-      "supports1m": true,
-      "prefer1m": true
-    },
-    {
-      "name": "claude-opus-5",
-      "labelOverride": "MiniMax M3.1-Flash",
-      "maxEffort": "max",
-      "supports1m": true,
-      "prefer1m": true
-    },
-    {
-      "name": "claude-haiku-4-5",
-      "labelOverride": "MiniMax M3",
-      "maxEffort": "max",
-      "supports1m": true,
-      "prefer1m": true
-    },
-    {
-      "name": "claude-opus-4-8",
-      "labelOverride": "DeepSeek-Flash-1214",
-      "maxEffort": "max",
-      "supports1m": true,
-      "prefer1m": true
-    }
-  ],
   "defaultModelEffort": "max",
-  "modelDiscoveryEnabled": false,
+  "modelDiscoveryEnabled": true,
   "modelCatalogEnabled": false,
   "inferenceCredentialHelperSilentRefreshEnabled": false,
   "promptSuggestionEnabled": false,

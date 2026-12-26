@@ -101,6 +101,11 @@ function resolveRoute(cfg, model) {
   // 1M-context picker variants name the route as "<model>[1m]" (e.g. claude-sonnet-5[1m]): route on the base ID.
   const bare = typeof model === 'string' ? model.replace(/\[1m\]\s*$/i, '').trim() : '';
   if (bare && cfg.routes[bare]) return { routeId: bare, route: cfg.routes[bare], fallback: false };
+  if (bare) {
+    const lc = String(bare).toLowerCase();
+    const hit = Object.keys(cfg.routes).find((k) => k.toLowerCase() === lc);
+    if (hit) return { routeId: hit, route: cfg.routes[hit], fallback: false };
+  }
   const id = cfg.defaultRoute;
   return { routeId: id, route: cfg.routes[id] || null, fallback: true };
 }
@@ -773,20 +778,28 @@ async function handle(req, res) {
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' }); return res.end(); }
   if (req.method === 'GET' && /\/v1\/models/.test(url.pathname)) {
     const cfg = getConfig();
-    const data = Object.values(cfg.routes).map((r) => {
+    const data = Object.values(cfg.routes).filter((r) => r.hidden !== true).map((r) => {
       const p = cfg.providers[r.provider] || {};
       const label = p.displayName || r.provider;
-      const displayName = r.provider === 'minimax' ? 'MiniMax ' + r.upstreamModel : (String(r.upstreamModel).toLowerCase().startsWith(String(label).toLowerCase()) ? r.upstreamModel : label + ' ' + r.upstreamModel);
+      const displayName = r.label || (r.provider === 'minimax' ? 'MiniMax ' + r.upstreamModel : (String(r.upstreamModel).toLowerCase().startsWith(String(label).toLowerCase()) ? r.upstreamModel : label + ' ' + r.upstreamModel));
       const maxCtx = r.contexts.length ? r.contexts[r.contexts.length - 1] : undefined;
-      const family = (String(r.id).match(/^claude-(opus|sonnet|haiku|fable|mythos)/) || [])[1];
+      const family = r.familyTier || ((String(r.id).match(/^claude-(opus|sonnet|haiku|fable|mythos)/) || [])[1]);
+      const maxEffort = r.maxEffort || (r.efforts.length ? r.efforts[r.efforts.length - 1] : undefined);
       return {
         id: r.id, type: 'model', display_name: displayName,
-        ...(maxCtx !== undefined && { max_input_tokens: maxCtx, supports_1m: maxCtx >= 1000000 }),
-        ...(r.efforts.length && { max_effort_level: r.efforts[r.efforts.length - 1] }),
+        ...(r.description && { description: r.description }),
+        ...(maxCtx !== undefined && { max_input_tokens: maxCtx, supports_1m: r.supports1m === true }),
+        ...(maxEffort && { max_effort_level: maxEffort }),
+        ...(r.efforts.length && { effort_levels: r.efforts }),
         ...(family && { anthropic_family_tier: family }),
+        ...(r.isFamilyDefault === true && { is_family_default: true }),
+        ...(r.prefer1m === true && { prefer_1m: true }),
+        ...(r.behavesAs && { behaves_as: r.behavesAs }),
+        ...(r.notClaude === true && { not_claude: true }),
         ...(r.contexts.length && { context_sizes: r.contexts }),
       };
     });
+    log('MODELS', 'served', 'n=' + data.length);
     return json(res, 200, { data, has_more: false });
   }
   // Token counting must never reach a model: the CLI calls it repeatedly (context meter, compaction, titles).

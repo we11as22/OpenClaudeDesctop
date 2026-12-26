@@ -63,7 +63,7 @@ This repository contains **only our own glue code, configuration templates and i
 | `asr/` | `speech-helper.swift`, `dictation-server.cjs`, `helper-Info.plist`, `disclaim-spawn.c`, `mock-helper.cjs`, `test-client.cjs` |
 | `build/assemble.sh` | Builds `build/app/Claude.app` from Electron + `app.asar` + DMG parts |
 | `build/entitlements.plist` | Entitlements used for ad-hoc signing (Team-ID keys removed) |
-| `build/tools/` | `pack.mjs` (`@electron/asar` plug for `bootstrap.js`), `patch-asar.mjs` (6 idempotent bundle patches), `package.json`, lockfile |
+| `build/tools/` | `pack.mjs` (`@electron/asar` plug for `bootstrap.js`), `patch-asar.mjs` (11 idempotent bundle patches), `package.json`, lockfile |
 | `build/asar-src/` | Our overlay for the extracted app: `bootstrap.js`, `package.json` (`main: bootstrap.js`) |
 | `build/config/` | Managed 3p config templates: `managed.json`, `managed.plist` (placeholders only) |
 
@@ -153,7 +153,7 @@ build/tools/node_modules/.bin/asar extract sources/dmg/app.asar.orig build/asar-
 cp build/asar-src/bootstrap.js build/asar-src/package.json build/asar-src-app/
 # the 9 native binaries live outside app.asar in the original — copy them in (same relative paths)
 cp -R sources/dmg/app.asar.unpacked/. build/asar-src-app/
-# apply the 6 anchored bundle patches (local dictation CSP/gate, site-check fail-open, gateway model names)
+# apply the 11 anchored bundle patches (dictation CSP/gate, site-check fail-open, gateway model names, per-model context/effort)
 node build/tools/patch-asar.mjs
 ```
 
@@ -164,13 +164,19 @@ The tracked `build/asar-src/` holds **only** the overlay (`bootstrap.js`, `packa
 - starts the local dictation WebSocket server (`asr/` from `Resources/asr`, override `CLAUDE_LOCAL_ASR_DIR`) and redirects the dictation credential IPC to it;
 - finally `require('./.vite/build/launcher.js')` — the original entry point.
 
-`build/tools/patch-asar.mjs` then applies 6 idempotent string patches to `build/asar-src-app/.vite/build/index.chunk-hq0lnea9.js` and `build/asar-src-app/.vite/build/managedConfigSchemas.js` (anchored to 19.56994.1; the script exits 1 if a snippet is missing and is a no-op on re-runs):
+`build/tools/patch-asar.mjs` then applies 11 idempotent string patches to `build/asar-src-app/.vite/build/index.chunk-hq0lnea9.js` and `build/asar-src-app/.vite/build/managedConfigSchemas.js` (anchored to 19.56994.1; the script exits 1 if a snippet is missing and is a no-op on re-runs):
 
 - `csp-connect-src-asr` — adds `ws://127.0.0.1:<CLAUDE_LOCAL_ASR_PORT or 18099>` to the renderer CSP `connect-src`;
 - `dictation-available-3p` — `dictationAvailable` is true when the managed config sets `dictationEnabled: true` (stock checks for an Anthropic stream credential);
 - `cu-gate-chicago` — `QNr()` returns true (Chicago / computer-use GrowthBook gate);
 - `site-check-PRi` / `site-check-IRi` — PreviewBlocklist site checks return `category0` (fail open) instead of requiring an Anthropic OAuth token;
 - `gateway-model-names` — `Yx()` in `managedConfigSchemas.js` accepts any model id for the `gateway` provider; stock drops `inferenceModels` entries that look like another vendor (e.g. `grok-4.7`). Delete `build/asar-src-app/compile-cache/managedConfigSchemas.js.arm64.jsc` (or the whole `compile-cache/` folder) before repacking, otherwise the stale V8 bytecode cache can shadow the patched file.
+- `model-context-env` — `ABa()` reads `CLAUDE_LOCAL_MODEL_CONTEXT_MAP` (JSON id→tokens exported by `guard/run.sh` from `providers.json` contexts) and sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` per selected model (logs `[oap] model-context`).
+- `discovery-model-fields` — gateway discovery maps `max_effort_level`, `prefer_1m` and `effort_levels` into the model option.
+- `effort-options-fallback` — `Nls()` gives unknown gateway ids an effort menu before `Mls()` clamps it.
+- `per-model-effort-options` — `Fds()` builds the menu from `model.effortLevels` (gateway `efforts`).
+- `native-efforts-no-ultracode` — models with explicit `effortLevels` do not get the injected Ultracode option.
+Delete `compile-cache/managedConfigSchemas.js.arm64.jsc` and `compile-cache/index.chunk-hq0lnea9.js.arm64.jsc` (or the whole `compile-cache/` folder) before repacking so the stale V8 bytecode cache cannot shadow the patched files.
 
 ### 2.2 Repack `app.asar`
 
@@ -239,26 +245,133 @@ node gateway/server.mjs                        # listens on 127.0.0.1:8080
 
 ```json
 {
-  "geo": { "endpoint": "https://ipinfo.io/json", "cacheTtlSec": 300, "timeoutMs": 4000 },
-  "defaultRoute": "claude-sonnet-5",
+  "geo": {
+    "endpoint": "https://ipinfo.io/json",
+    "cacheTtlSec": 300,
+    "timeoutMs": 6000
+  },
+  "defaultRoute": "deepseek-flash",
   "providers": {
     "minimax": {
       "displayName": "MiniMax",
       "baseUrl": "https://api.minimax.io/anthropic",
       "apiKeyEnv": "MINIMAX_API_KEY",
-      "blockedCountries": ["RU", "BY", "IR", "KP", "SY", "CU"]
+      "blockedCountries": [
+        "RU",
+        "BY",
+        "IR",
+        "KP",
+        "SY",
+        "CU"
+      ]
+    },
+    "alfa": {
+      "displayName": "Muse Glimmer (alfa GPU)",
+      "baseUrl": "http://10.148.80.7:30014/v1",
+      "protocol": "openai",
+      "apiKeyEnv": "ALFA_API_KEY",
+      "blockedCountries": []
+    },
+    "grok": {
+      "displayName": "Grok (xAI)",
+      "baseUrl": "https://api.grok.com/v1",
+      "protocol": "openai",
+      "apiKeyEnv": "XAI_API_KEY",
+      "blockedCountries": [
+        "RU",
+        "BY",
+        "IR",
+        "KP",
+        "SY",
+        "CU"
+      ]
     }
   },
   "routes": {
-    "claude-sonnet-5": { "provider": "minimax", "upstreamModel": "MiniMax-M4" },
-    "claude-opus-5": { "provider": "minimax", "upstreamModel": "MiniMax-M3.1-Flash" },
-    "claude-haiku-4-5": { "provider": "minimax", "upstreamModel": "MiniMax-M3" },
-    "claude-opus-4-8": { "provider": "minimax", "upstreamModel": "DeepSeek-Flash" }
+    "deepseek-flash": {
+      "provider": "minimax",
+      "upstreamModel": "DeepSeek-Flash",
+      "label": "DeepSeek-Flash",
+      "familyTier": "sonnet",
+      "isFamilyDefault": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ],
+      "supports1m": true,
+      "prefer1m": true,
+      "description": "1M context window"
+    },
+    "minimax-m4": {
+      "provider": "minimax",
+      "upstreamModel": "MiniMax-M4",
+      "label": "MiniMax M4",
+      "familyTier": "opus",
+      "isFamilyDefault": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ],
+      "supports1m": true,
+      "prefer1m": true,
+      "description": "1M context window"
+    },
+    "muse-glimmer-1.5-fp8": {
+      "provider": "alfa",
+      "upstreamModel": "muse-glimmer-1.5-fp8",
+      "label": "Muse Glimmer 1.5",
+      "description": "1M context window",
+      "familyTier": "haiku",
+      "isFamilyDefault": true,
+      "supports1m": true,
+      "prefer1m": true,
+      "maxEffort": "xhigh",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "contexts": [
+        1048576
+      ]
+    },
+    "grok-4.7": {
+      "provider": "grok",
+      "upstreamModel": "grok-4.7",
+      "label": "Grok 4.7",
+      "maxEffort": "xhigh",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "contexts": [
+        500000
+      ],
+      "familyTier": "sonnet",
+      "description": "500k context window"
+    }
   }
 }
 ```
 
-- `routes.<id>` is the model `name` the app requests (must match `inferenceModels[].name` in the managed config); `upstreamModel` is sent to the provider; `provider` names an entry in `providers`.
+- `routes.<id>` is the model id the app requests (with discovery it is the id from `/v1/models`; legacy aliases can be hidden from the picker with `hidden: true`); `upstreamModel` is sent to the provider; `provider` names an entry in `providers`. Route metadata for the picker: `label`, `description`, `familyTier` (sonnet/opus/haiku), `isFamilyDefault`, `efforts` (also exposed as `effort_levels`), `maxEffort`, `contexts`, `supports1m`/`prefer1m`.
 - The file is hot-reloaded when its mtime changes (errors keep the last good config). Missing file → built-in MiniMax defaults.
 - `blockedCountries` empty/absent → no geo check for that provider.
 - `providers.<id>.protocol: "openai"` switches the provider to the Anthropic↔OpenAI Chat Completions translator (`POST <baseUrl>/chat/completions`); `apiKeyEnv` is sent as `Authorization: Bearer` (may be omitted for keyless local endpoints). Add `chatTemplateKwargs: true` only for vLLM/Qwen endpoints — it sends `chat_template_kwargs.enable_thinking`, which other OpenAI-compatible vendors reject. Reasoning controls go out as `reasoning_effort`, clamped to the route's `efforts`.
@@ -311,9 +424,9 @@ Quick test: `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","param
 | `inferenceGatewayBaseUrl` | `http://127.0.0.1:8080` | gateway address |
 | `inferenceCredentialKind` / `inferenceGatewayAuthScheme` | `static` / `bearer` | static bearer credential |
 | `inferenceGatewayApiKey` | `YOUR_LOCAL_GATEWAY_KEY` | placeholder — not validated by the gateway; never put a real provider key here (it lives in `app.asar`/plist) |
-| `inferenceModels` | 4 entries: `claude-sonnet-5`→“MiniMax M4”, `claude-opus-5`→“MiniMax M3.1-Flash”, `claude-haiku-4-5`→“MiniMax M3”, `claude-opus-4-8`→“DeepSeek-Flash-1214”; all `maxEffort:"max"`, `supports1m:true`, `prefer1m:true` | models shown in the picker; each `name` must exist in `routes`. `prefer1m:true` keeps one entry per model (otherwise `supports1m:true` adds a second `<label> 1M` entry) |
+| `inferenceModels` | (not set in the template) | optional static picker override; with `modelDiscoveryEnabled:true` and no list the picker and tier roles come from gateway `GET /v1/models` |
 | `defaultModelEffort` | `"max"` | default effort |
-| `modelDiscoveryEnabled`, `modelCatalogEnabled` | `false` | no `GET /v1/models`, no catalog download |
+| `modelDiscoveryEnabled`, `modelCatalogEnabled` | `true`, `false` | gateway model discovery on (picker/roles from `GET /v1/models`); no catalog download |
 | `skipWebFetchPreflight` | `true` | WebFetch without `api.anthropic.com` preflight |
 | `disableAutoUpdates`, `bootstrapEnabled` | `true`, `false` | no updates, no bootstrap config fetch |
 | `disableNonessentialTelemetry`, `disableEssentialTelemetry`, `disableNonessentialServices` | `true` | telemetry/services off |
@@ -323,7 +436,9 @@ Quick test: `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","param
 | `allowedPluginMarketplaces`, `userPluginMarketplacesEnabled` | official github marketplace, `true` | plugin marketplaces (network-dependent) |
 | `managedMcpServers` | `localsearch` stdio (`node` + `<REPO>/search/search-mcp.mjs`) | local web_search/fetch_url MCP server |
 
-`inferenceModels` entries accept `{ name, labelOverride, supports1m, prefer1m, anthropicFamilyTier, isFamilyDefault, behavesAs, maxEffort (low|medium|high|xhigh|max), minDesktopVersion }` (up to 200). Stock Desktop silently drops any `inferenceModels` entry whose name looks like a non-Anthropic vendor (e.g. `grok-4.7`); the `gateway-model-names` bundle patch lifts that check for the `gateway` provider. Without the patch keep a `claude-*`-looking `name` and put the real name in `labelOverride`. `labelOverride` is the picker title — use the real model name (no tier suffix in parentheses; it is only cosmetic). `supports1m: true` makes the model offer 1M context: with `prefer1m: true` the picker shows a single entry that requests `<name>[1m]`, while `prefer1m: false` shows two entries (`<label>` and `<label> 1M`); the gateway routes `<name>[1m]` on the base id (see `resolveRoute` in `gateway/server.mjs`). Set `supports1m: false` for models without a 1M window. Context size is not a separate field: the app hands the model ID to the embedded Claude Code CLI, which maps `claude-*-5[1m]`/`claude-haiku-4-5[1m]` to a 1,000,000-token window and plain names to their family default (e.g. `claude-haiku-4-5` → 200,000); for a custom/unrecognized id set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to its real window — e.g. `~/.claude/settings.json` `{"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "500000"}}` (or the launch environment). The CLI applies it to unrecognized ids only and ignores it for known catalog ids unless `DISABLE_COMPACT` is also set, so 1M routes keep 1M; auto-compact triggers around 96% of the declared window (500000 → `effectiveWindow=480000`). Tier roles follow the model family: the small/fast role (session titles, background helpers) takes the `haiku`-tier entry, the main model is the user's picker choice and the capable/heavy role takes the `opus`-tier entry — so keep three routes named `claude-haiku-4-5`, `claude-sonnet-5` and `claude-opus-5` and point them at the small, default and largest upstream models. `maxEffort` caps the effort levels the picker offers for that model; the client then sends reasoning controls as `output_config.effort` (plus `thinking` when it uses extended thinking). Anthropic-protocol providers receive them unchanged; for `protocol: "openai"` providers `anthropicToOpenAI` maps them to `reasoning_effort` (clamped to the route's `efforts`; vLLM's Qwen template rejects `medium`/`max` with HTTP 400, so its route lists only the accepted levels) and, only when `providers.<id>.chatTemplateKwargs: true` (vLLM/Qwen), `chat_template_kwargs.enable_thinking` (off only when neither effort nor thinking was requested). Request logs show `effort=` and `thinking=` for verification. `POST /v1/messages/count_tokens` is answered locally from a size-based estimate (`{ input_tokens }`) instead of being sent to a model: Claude Code calls it constantly for the context meter and compaction, and translating it into a full chat request floods the provider. Per-model reasoning and context lists live in `gateway/providers.json` on each route: `efforts` (`["low","medium","high","xhigh","max"]` or e.g. `["low","high"]` for a vLLM Qwen) is enforced by the gateway — a requested level outside the list is clamped to the next higher declared level (or the highest) before the request reaches the provider; `contexts` (e.g. `[262144, 524288, 1048576]` for Qwen, `[400000, 1000000]` for MiniMax) documents the real window and is exposed by `GET /v1/models` as `context_sizes`, `max_input_tokens`, `supports_1m`, `max_effort_level` and `anthropic_family_tier`. The Desktop managed schema itself has no per-model context or effort lists: the picker only offers the effort levels up to `maxEffort` and at most two context entries per model (`<name>` and `<name> 1M` via `supports1m`/`prefer1m`); arbitrary window sizes in the picker would need an app patch. See `PLAN.md` §3 for the full schema notes. To add a provider: add `providers.<id>` + `routes.<model>` in `gateway/providers.json`, add the key to `gateway/keys.env`, add the model to `inferenceModels`, re-run `scripts/apply-config.sh` and `build/assemble.sh`.
+**Legacy static-list notes (the template now uses gateway discovery — see Model discovery above).** `inferenceModels` entries accept `{ name, labelOverride, supports1m, prefer1m, anthropicFamilyTier, isFamilyDefault, behavesAs, maxEffort (low|medium|high|xhigh|max), minDesktopVersion }` (up to 200). Stock Desktop silently drops any `inferenceModels` entry whose name looks like a non-Anthropic vendor (e.g. `grok-4.7`); the `gateway-model-names` bundle patch lifts that check for the `gateway` provider. Without the patch keep a `claude-*`-looking `name` and put the real name in `labelOverride`. `labelOverride` is the picker title — use the real model name (no tier suffix in parentheses; it is only cosmetic). `supports1m: true` makes the model offer 1M context: with `prefer1m: true` the picker shows a single entry that requests `<name>[1m]`, while `prefer1m: false` shows two entries (`<label>` and `<label> 1M`); the gateway routes `<name>[1m]` on the base id (see `resolveRoute` in `gateway/server.mjs`). Set `supports1m: false` for models without a 1M window. Context size is not a separate field: the app hands the model ID to the embedded Claude Code CLI, which maps `claude-*-5[1m]`/`claude-haiku-4-5[1m]` to a 1,000,000-token window and plain names to their family default (e.g. `claude-haiku-4-5` → 200,000); for a custom/unrecognized id set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to its real window — e.g. `~/.claude/settings.json` `{"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "500000"}}` (or the launch environment). The CLI applies it to unrecognized ids only and ignores it for known catalog ids unless `DISABLE_COMPACT` is also set, so 1M routes keep 1M; auto-compact triggers around 96% of the declared window (500000 → `effectiveWindow=480000`). Tier roles follow the model family: the small/fast role (session titles, background helpers) takes the `haiku`-tier entry, the main model is the user's picker choice and the capable/heavy role takes the `opus`-tier entry — so keep three routes named `claude-haiku-4-5`, `claude-sonnet-5` and `claude-opus-5` and point them at the small, default and largest upstream models. `maxEffort` caps the effort levels the picker offers for that model; the client then sends reasoning controls as `output_config.effort` (plus `thinking` when it uses extended thinking). Anthropic-protocol providers receive them unchanged; for `protocol: "openai"` providers `anthropicToOpenAI` maps them to `reasoning_effort` (clamped to the route's `efforts`; vLLM's Qwen template rejects `medium`/`max` with HTTP 400, so its route lists only the accepted levels) and, only when `providers.<id>.chatTemplateKwargs: true` (vLLM/Qwen), `chat_template_kwargs.enable_thinking` (off only when neither effort nor thinking was requested). Request logs show `effort=` and `thinking=` for verification. `POST /v1/messages/count_tokens` is answered locally from a size-based estimate (`{ input_tokens }`) instead of being sent to a model: Claude Code calls it constantly for the context meter and compaction, and translating it into a full chat request floods the provider. Per-model reasoning and context lists live in `gateway/providers.json` on each route: `efforts` (`["low","medium","high","xhigh","max"]` or e.g. `["low","high"]` for a vLLM Qwen) is enforced by the gateway — a requested level outside the list is clamped to the next higher declared level (or the highest) before the request reaches the provider; `contexts` (e.g. `[262144, 524288, 1048576]` for Qwen, `[400000, 1000000]` for MiniMax) documents the real window and is exposed by `GET /v1/models` as `context_sizes`, `max_input_tokens`, `supports_1m`, `max_effort_level` and `anthropic_family_tier`. The Desktop managed schema itself has no per-model context or effort lists: the picker only offers the effort levels up to `maxEffort` and at most two context entries per model (`<name>` and `<name> 1M` via `supports1m`/`prefer1m`); arbitrary window sizes in the picker would need an app patch. See `PLAN.md` §3 for the full schema notes. To add a provider: add `providers.<id>` + `routes.<model>` in `gateway/providers.json`, add the key to `gateway/keys.env`, add the model to `inferenceModels`, re-run `scripts/apply-config.sh` and `build/assemble.sh`.
+
+**Model discovery, roles and per-model limits (template defaults).** With `modelDiscoveryEnabled: true` and no `inferenceModels`, the picker and the tier roles come from gateway `GET /v1/models`. Route metadata: `label`→`display_name`, `description`, `familyTier`→`anthropic_family_tier` (sonnet/opus/haiku), `isFamilyDefault`→`is_family_default`, `maxEffort`→`max_effort_level`, `efforts`→`effort_levels`, `contexts`→`max_input_tokens`/`context_sizes`, `supports1m`/`prefer1m`→`supports_1m`/`prefer_1m`. Roles: `haiku` = small/fast (`ANTHROPIC_DEFAULT_HAIKU_MODEL`), `opus` default = capable role, `sonnet` default = default model; `isFamilyDefault` chooses among models sharing a tier (example: sonnet — DeepSeek-Flash default + Grok 4.7 non-default; opus — MiniMax M4; haiku — Muse Glimmer 1.5). No `claude-*` route names are needed (`gateway-model-names` patch lifts the stock non-Anthropic filter). Per-model context: `guard/run.sh` exports `CLAUDE_LOCAL_MODEL_CONTEXT_MAP` from `contexts`; the `model-context-env` patch makes the app set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` for the selected model id (500000 → effectiveWindow 480000). Per-model reasoning: `efforts` becomes `effort_levels`; `discovery-model-fields`, `per-model-effort-options`, `effort-options-fallback` and `native-efforts-no-ultracode` make the UI show exactly the native list from config (no injected Ultracode). `anthropicToOpenAI` maps the chosen effort to `reasoning_effort`, clamped to route `efforts`; `chat_template_kwargs.enable_thinking` is sent only when `providers.<id>.chatTemplateKwargs: true` (vLLM/Qwen-style templates).
 
 ## 6.1 Local auto mode classifier (optional but recommended)
 
@@ -382,12 +497,12 @@ Manual checks after building:
 - [ ] `git status --short` shows no untracked artifacts; `git ls-files` lists only our scripts/config/docs.
 - [ ] `ls build/app/Claude.app/Contents/Resources` shows `app.asar`, `app.asar.unpacked/`, `ion-dist.asar`, `managed.plist`, `asr/`, `smol-bin.arm64.img`.
 - [ ] `codesign --verify --deep --strict build/app/Claude.app` succeeds; `plutil -lint build/app/Claude.app/Contents/Resources/managed.plist` is OK.
-- [ ] `node build/tools/patch-asar.mjs` reports all 6 patches `already applied` on the built tree.
+- [ ] `node build/tools/patch-asar.mjs` reports all 11 patches `already applied` on the built tree.
 - [ ] `curl -s http://127.0.0.1:8080/v1/models` returns the routes in `gateway/providers.json`; `gateway/gateway.log` shows `gateway (routes: …) listening on 127.0.0.1:8080`.
 - [ ] Model ping returns HTTP 200 for each route id whose provider has a key (`POST /v1/messages` with `max_tokens: 1`; see `AGENTS.md` §6; skip unkeyed examples such as `grok-4.7`).
 - [ ] Guard tests (§4 / `AGENTS.md` §7): `claude.ai`, `api.anthropic.com`, `sentry.io` via the proxy → 403; `example.com` → 200.
 - [ ] `./guard/run.sh` opens the Claude window with no Anthropic login; `build/m1.log` contains `[bootstrap] managed plist = …/managed.plist` and `asr: local dictation server started`.
-- [ ] Model picker shows every entry in `inferenceModels`; the config health check (`getConfigHealth`) reports no warnings.
+- [ ] Model picker shows every model from gateway `/v1/models` (or `inferenceModels` when set); the config health check (`getConfigHealth`) reports no warnings.
 - [ ] `guard/guard.log` shows no unexpected allowed Anthropic/telemetry hosts.
 - [ ] Manual smoke: send a message in a Code session (model from `inferenceModels`), switch model/effort in the picker, press Dictate and see text inserted (after granting Microphone + Speech Recognition), and `web_search` from the MCP server.
 

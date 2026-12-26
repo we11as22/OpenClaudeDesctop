@@ -196,7 +196,7 @@ The CLI checksums must match the files downloaded in Step 3.
 node build/tools/patch-asar.mjs            # patches .../index.chunk-hq0lnea9.js and .../managedConfigSchemas.js
 ```
 
-`patch-asar.mjs` applies 6 anchored string patches (listed in §5). It prints `applied` /
+`patch-asar.mjs` applies 11 anchored string patches (listed in §5). It prints `applied` /
 `already applied` per patch, or exits 1 if a chunk does not match (wrong app version — do not
 skip silently: without them Dictate is hidden, preview site checks fail closed, and non-Anthropic
 gateway model ids such as `grok-4.7` are dropped from `inferenceModels`). After patching, delete
@@ -299,9 +299,9 @@ Re-run `assemble.sh` after rebuilding the dictation helper, changing the managed
 | `inferenceGatewayBaseUrl` | `http://127.0.0.1:8080` | gateway address |
 | `inferenceCredentialKind` / `inferenceGatewayAuthScheme` | `"static"` / `"bearer"` | static bearer credential |
 | `inferenceGatewayApiKey` | placeholder `YOUR_LOCAL_GATEWAY_KEY` | gateway does not validate inbound auth; never put a real key here (it is baked into the app bundle) |
-| `inferenceModels` | 4 entries — see table below | model picker entries; each `name` must exist in `gateway/providers.json` routes |
+| `inferenceModels` | (not set in the template) | optional static picker override; with `modelDiscoveryEnabled: true` the picker and role tiers come from gateway `GET /v1/models` |
 | `defaultModelEffort` | `"max"` | default effort |
-| `modelDiscoveryEnabled`, `modelCatalogEnabled` | `false` | no `GET /v1/models` at startup, no catalog download |
+| `modelDiscoveryEnabled`, `modelCatalogEnabled` | `true`, `false` | gateway model discovery on (picker/roles from `GET /v1/models`); no catalog download |
 | `inferenceCredentialHelperSilentRefreshEnabled` | `false` | no silent helper refresh in background |
 | `promptSuggestionEnabled`, `autoModeEnabled` | `false` | no background model calls / no judge requests |
 | `skipWebFetchPreflight` | `true` | WebFetch works without `api.anthropic.com` preflight |
@@ -313,7 +313,7 @@ Re-run `assemble.sh` after rebuilding the dictation helper, changing the managed
 | `userPluginMarketplacesEnabled` | `true` | user marketplaces |
 | `managedMcpServers` | `[{name:"localsearch", transport:"stdio", command:"node", args:["<REPO>/search/search-mcp.mjs"]}]` | local `web_search`/`fetch_url` MCP |
 
-`inferenceModels` (all `maxEffort: "max"`, `supports1m: true`, `prefer1m: false`):
+**Legacy static-list notes (the template now uses gateway discovery — see Model discovery above).** `inferenceModels` (all `maxEffort: "max"`, `supports1m: true`, `prefer1m: false`):
 
 | `name` (route id) | `labelOverride` (picker label) | gateway `upstreamModel` |
 |---|---|---|
@@ -339,7 +339,7 @@ python3 -c "import json,plistlib; plistlib.dump(json.load(open('build/config/man
 
 ## 5. Code patches summary
 
-Only two things differ from the original app: our own entry script and 6 anchored string patches
+Only two things differ from the original app: our own entry script and 11 anchored string patches
 in two minified chunks (`index.chunk-hq0lnea9.js`, `managedConfigSchemas.js`). Everything else is stock 19.56994.1.
 
 ### `build/asar-src/bootstrap.js` (tracked overlay; `package.json` sets `"main": "bootstrap.js"`)
@@ -369,12 +369,21 @@ in two minified chunks (`index.chunk-hq0lnea9.js`, `managedConfigSchemas.js`). E
 | `cu-gate-chicago` | `function QNr()` inside the Chicago (Cowork/computer-use) GrowthBook gate `mk()` | `return!1` → `return!0` | opens the gate without Anthropic feature-flag answers |
 | `site-check-PRi` | `async function PRi(...)` — PreviewBlocklist per-site classification | early `return{category:"category0",org_policy:null};` | fails open instead of asking Anthropic for a signed classification (needs an OAuth token otherwise) |
 | `site-check-IRi` | `async function IRi(...)` — PreviewBlocklist site-list check | early `return{category:"category0"};` | built-in browser/preview is not blocked when claude.ai is unreachable |
-| `gateway-model-names` | `Yx()` in `managedConfigSchemas.js` (managed `inferenceModels` validator) | returns `{ok:true}` for the `gateway` provider | keeps real model ids such as `grok-4.7`/`qwen4-35b-a3b` in the picker instead of dropping non-Anthropic names |
+| `gateway-model-names` | `Yx()` in `managedConfigSchemas.js` (managed `inferenceModels` validator) | returns `{ok:true}` for the `gateway` provider | keeps real model ids such as `grok-4.7` in the picker instead of dropping non-Anthropic names |
+| `model-context-env` | `ABa()` (window lookup) | falls back to `CLAUDE_LOCAL_MODEL_CONTEXT_MAP` (JSON id→tokens from `guard/run.sh`) and logs `[oap] model-context` | per-model context window without claude-* ids |
+| `discovery-model-fields` | `/v1/models` parser (near `anthropic_family_tier`) | maps `max_effort_level`, `prefer_1m`, `effort_levels` into the model option | native effort list and 1M variant survive discovery |
+| `effort-options-fallback` | `Nls()` effort table lookup | unknown ids fall back to low/medium/high/xhigh/max | reasoning menu exists for gateway models |
+| `per-model-effort-options` | `Fds()` per-model thinking lookup | builds `effort_options` from `model.effortLevels` | UI shows exactly the efforts from config |
+| `native-efforts-no-ultracode` | picker model builder (near `Als()`) | skips the Ultracode injection when `effortLevels` is set | native list only |
 
 The script is idempotent (re-runs are no-ops), fails loudly if a snippet is missing, and reproduces
 the reference working bundle byte-for-byte from the stock chunk. After patching, delete
 `build/asar-src-app/compile-cache/managedConfigSchemas.js.arm64.jsc` (or the whole
 `compile-cache/` folder) before packing — the V8 bytecode cache can otherwise shadow the patched JS.
+
+### Model discovery, roles and per-model limits
+
+With the template, `inferenceModels` is unset and `modelDiscoveryEnabled: true`: the picker and the tier roles are built from gateway `GET /v1/models` (per route: `label`→`display_name`, `description`, `familyTier`→`anthropic_family_tier`, `isFamilyDefault`→`is_family_default`, `maxEffort`→`max_effort_level`, `efforts`→`effort_levels`, `supports1m`/`prefer1m`→`supports_1m`/`prefer_1m`, `contexts`→`max_input_tokens`/`context_sizes`). Tier roles: `haiku` = small/fast (`ANTHROPIC_DEFAULT_HAIKU_MODEL`), `opus` default = capable role, `sonnet` default = default model; `isFamilyDefault` chooses among models sharing a tier (example: sonnet — DeepSeek-Flash default + Grok 4.7 non-default; opus — MiniMax M4; haiku — Muse Glimmer 1.5). Per-model context: `guard/run.sh` exports `CLAUDE_LOCAL_MODEL_CONTEXT_MAP` from `contexts`; `ABa()` (`model-context-env` patch) sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` for the selected model id (logs `[oap] model-context <id>=<tokens>`). Per-model reasoning: `efforts` goes out as `effort_levels`; `discovery-model-fields`, `per-model-effort-options`, `effort-options-fallback` and `native-efforts-no-ultracode` make the UI show exactly the native effort list from config (no injected Ultracode). `inferenceModels` stays an optional static override; stock Desktop drops non-Anthropic names there unless the `gateway-model-names` patch is applied.
 
 ## 6. Gateway (local Anthropic-compatible router)
 
@@ -524,7 +533,7 @@ Build:
       `ion-dist.asar`, `managed.plist`, `asr/`, `smol-bin.arm64.img`.
 - [ ] `codesign --verify --deep --strict build/app/Claude.app` succeeds;
       `plutil -lint build/app/Claude.app/Contents/Resources/managed.plist` is OK.
-- [ ] `node build/tools/patch-asar.mjs` reports all 6 patches `already applied` on the built tree.
+- [ ] `node build/tools/patch-asar.mjs` reports all 11 patches `already applied` on the built tree.
 
 Runtime:
 

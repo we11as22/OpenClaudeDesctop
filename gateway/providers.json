@@ -4,7 +4,7 @@
     "cacheTtlSec": 300,
     "timeoutMs": 6000
   },
-  "defaultRoute": "claude-sonnet-5",
+  "defaultRoute": "deepseek-flash",
   "providers": {
     "minimax": {
       "displayName": "MiniMax",
@@ -20,12 +20,11 @@
       ]
     },
     "alfa": {
-      "displayName": "Qwen4 (alfa GPU)",
-      "baseUrl": "http://YOUR_GPU_SERVER:30003/v1",
+      "displayName": "Muse Glimmer (alfa GPU)",
+      "baseUrl": "http://10.148.80.7:30014/v1",
       "protocol": "openai",
       "apiKeyEnv": "ALFA_API_KEY",
-      "blockedCountries": [],
-      "chatTemplateKwargs": true
+      "blockedCountries": []
     },
     "grok": {
       "displayName": "Grok (xAI)",
@@ -43,9 +42,33 @@
     }
   },
   "routes": {
-    "claude-opus-5": {
+    "deepseek-flash": {
+      "provider": "minimax",
+      "upstreamModel": "DeepSeek-Flash",
+      "label": "DeepSeek-Flash",
+      "familyTier": "sonnet",
+      "isFamilyDefault": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ],
+      "supports1m": true,
+      "prefer1m": true,
+      "description": "1M context window"
+    },
+    "minimax-m4": {
       "provider": "minimax",
       "upstreamModel": "MiniMax-M4",
+      "label": "MiniMax M4",
+      "familyTier": "opus",
+      "isFamilyDefault": true,
       "efforts": [
         "low",
         "medium",
@@ -56,54 +79,36 @@
       "contexts": [
         400000,
         1000000
-      ]
-    },
-    "claude-sonnet-5": {
-      "provider": "minimax",
-      "upstreamModel": "DeepSeek-Flash",
-      "efforts": [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
       ],
-      "contexts": [
-        400000,
-        1000000
-      ]
+      "supports1m": true,
+      "prefer1m": true,
+      "description": "1M context window"
     },
-    "claude-haiku-4-5": {
+    "muse-glimmer-1.5-fp8": {
       "provider": "alfa",
-      "upstreamModel": "qwen4-35b-a3b",
-      "efforts": [
-        "low",
-        "high"
-      ],
-      "contexts": [
-        262144,
-        524288,
-        1048576
-      ]
-    },
-    "claude-opus-4-8": {
-      "provider": "minimax",
-      "upstreamModel": "DeepSeek-Flash",
+      "upstreamModel": "muse-glimmer-1.5-fp8",
+      "label": "Muse Glimmer 1.5",
+      "description": "1M context window",
+      "familyTier": "haiku",
+      "isFamilyDefault": true,
+      "supports1m": true,
+      "prefer1m": true,
+      "maxEffort": "xhigh",
       "efforts": [
         "low",
         "medium",
         "high",
-        "xhigh",
-        "max"
+        "xhigh"
       ],
       "contexts": [
-        400000,
-        1000000
+        1048576
       ]
     },
     "grok-4.7": {
       "provider": "grok",
       "upstreamModel": "grok-4.7",
+      "label": "Grok 4.7",
+      "maxEffort": "xhigh",
       "efforts": [
         "low",
         "medium",
@@ -112,7 +117,9 @@
       ],
       "contexts": [
         500000
-      ]
+      ],
+      "familyTier": "sonnet",
+      "description": "500k context window"
     }
   }
 }

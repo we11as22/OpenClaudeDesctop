@@ -89,57 +89,6 @@
 	<false/>
 	<key>inferenceGatewayBaseUrl</key>
 	<string>http://127.0.0.1:8080</string>
-	<key>inferenceModels</key>
-	<array>
-		<dict>
-			<key>labelOverride</key>
-			<string>MiniMax M4</string>
-			<key>maxEffort</key>
-			<string>max</string>
-			<key>name</key>
-			<string>claude-sonnet-5</string>
-			<key>prefer1m</key>
-			<true/>
-			<key>supports1m</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>labelOverride</key>
-			<string>MiniMax M3.1-Flash</string>
-			<key>maxEffort</key>
-			<string>max</string>
-			<key>name</key>
-			<string>claude-opus-5</string>
-			<key>prefer1m</key>
-			<true/>
-			<key>supports1m</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>labelOverride</key>
-			<string>MiniMax M3</string>
-			<key>maxEffort</key>
-			<string>max</string>
-			<key>name</key>
-			<string>claude-haiku-4-5</string>
-			<key>prefer1m</key>
-			<true/>
-			<key>supports1m</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>labelOverride</key>
-			<string>DeepSeek-Flash-1214</string>
-			<key>maxEffort</key>
-			<string>max</string>
-			<key>name</key>
-			<string>claude-opus-4-8</string>
-			<key>prefer1m</key>
-			<true/>
-			<key>supports1m</key>
-			<true/>
-		</dict>
-	</array>
 	<key>inferenceProvider</key>
 	<string>gateway</string>
 	<key>isClaudeCodeForDesktopEnabled</key>
@@ -162,7 +111,7 @@
 	<key>modelCatalogEnabled</key>
 	<false/>
 	<key>modelDiscoveryEnabled</key>
-	<false/>
+	<true/>
 	<key>promptSuggestionEnabled</key>
 	<false/>
 	<key>skipWebFetchPreflight</key>
