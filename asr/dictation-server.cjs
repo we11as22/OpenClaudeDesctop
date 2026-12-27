@@ -44,6 +44,8 @@ function startDictationServer(opts) {
     let child = null;
     let closing = false;
     let ended = false;
+    let lastInterim = '';
+    let lastPartialAt = 0;
     let closeTimer = null;
     let stdoutBuf = '';
     const t0 = Date.now();
@@ -55,11 +57,51 @@ function startDictationServer(opts) {
       }
     };
 
+    // On-device SFSpeechRecognizer does not emit a final/error at a pause: it silently
+    // restarts its hypothesis and starts sending partials for the new phrase. Detect that
+    // restart and settle the previous phrase instead of overwriting (and losing) it.
+    const normText = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const commonPrefixLen = (a, b) => {
+      const n = Math.min(a.length, b.length);
+      let i = 0;
+      while (i < n && a[i] === b[i]) i++;
+      return i;
+    };
+    const isContinuation = (prev, next) => {
+      const a = normText(prev), b = normText(next);
+      if (!a) return true;
+      if (!b) return false;
+      if (b.indexOf(a) === 0) return true;                 // grew
+      if (a.indexOf(b) === 0) return b.length >= a.length * 0.6; // trailing retraction
+      return commonPrefixLen(a, b) >= Math.min(a.length, b.length) * 0.6; // revision, same start
+    };
+    const isSegmentRestart = (prev, next, gapMs) => {
+      if (!prev.trim() || !next.trim()) return false;
+      if (isContinuation(prev, next)) return false;
+      const a = normText(prev), b = normText(next);
+      const cp = commonPrefixLen(a, b);
+      // clearly a different, shorter phrase (new utterance after a pause)
+      if (b.length / Math.max(1, a.length) < 0.65 && cp < b.length * 0.6) return true;
+      // a pause happened and the new text does not continue the old one
+      if (gapMs >= 800 && cp < Math.min(a.length, b.length) * 0.5) return true;
+      return false;
+    };
+    const commitSegment = (text, label) => {
+      if (!text || !text.trim()) return;
+      sendJson({ type: 'TranscriptText', data: text });
+      sendJson({ type: 'TranscriptEndpoint' });
+      LOG(label || 'final segment', el(), JSON.stringify(text.slice(0, 80)));
+    };
+
     const endSession = () => {
       if (ended) return;
       ended = true;
       if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
       if (ws.readyState === 1) {
+        if (lastInterim.trim()) {
+          commitSegment(lastInterim, 'final segment (committed at end)');
+          lastInterim = '';
+        }
         sendJson({ type: 'TranscriptEndpoint' });
         sendJson({ type: 'TranscriptStreamEnd' });
         setTimeout(() => { try { if (ws.readyState === 1) ws.close(1000, 'done'); } catch (_) {} }, 30);
@@ -79,23 +121,53 @@ function startDictationServer(opts) {
     const handleHelperEvent = (msg) => {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'ready') {
+        lastInterim = '';
         LOG('helper ready', JSON.stringify({ locale: msg.locale, sampleRate: msg.sampleRate, onDevice: msg.onDevice, auth: msg.auth, source: msg.source }));
       } else if (msg.type === 'partial') {
         if (typeof msg.text === 'string' && msg.text.trim()) {
+          const prev = lastInterim;
+          const now = Date.now();
+          const gapMs = lastPartialAt ? now - lastPartialAt : 0;
+          let restart = false;
+          if (prev.trim() && isSegmentRestart(prev, msg.text, gapMs)) {
+            // New utterance after a pause: settle the previous phrase before showing the new one.
+            restart = true;
+            commitSegment(prev, 'final segment (segment restart)');
+            lastInterim = '';
+          }
+          lastInterim = msg.text;
+          lastPartialAt = now;
+          LOG('partial', el(), JSON.stringify(msg.text.slice(0, 120))
+            + (restart ? ' (RESTART after ' + gapMs + 'ms, prev committed)' : '')
+            + (!restart && prev && msg.text.length < prev.length ? ' (SHRANK from ' + prev.length + ')' : ''));
           sendJson({ type: 'TranscriptInterim', data: msg.text });
         }
       } else if (msg.type === 'final') {
-        const text = typeof msg.text === 'string' ? msg.text : '';
+        let text = typeof msg.text === 'string' ? msg.text : '';
+        let recovered = false;
+        const prev = lastInterim;
+        if (!text.trim() && prev.trim()) {
+          // A pause can make the on-device recognizer finish the segment with empty text;
+          // commit the last interim so words spoken before the pause are not lost.
+          text = prev;
+          recovered = true;
+        } else if (prev.trim() && text.trim() && isSegmentRestart(prev, text, lastPartialAt ? Date.now() - lastPartialAt : 0)) {
+          // The final belongs to a new utterance than the last interim: settle the old one first.
+          commitSegment(prev, 'final segment (segment restart at final)');
+        }
+        lastInterim = '';
         if (text.trim()) {
-          sendJson({ type: 'TranscriptText', data: text });
-          sendJson({ type: 'TranscriptEndpoint' });
-          LOG('final segment', JSON.stringify(text.slice(0, 80)));
+          commitSegment(text, recovered ? 'final segment (recovered from interim)' : 'final segment');
         }
       } else if (msg.type === 'error') {
         if (msg.recoverable === true) {
-          // Transient recognizer glitch mid-session (e.g. "no speech detected"); keep the
-          // dictation session open and let the helper start a fresh segment on the next audio.
-          LOG('helper recoverable error', msg.code, msg.message || '');
+          // Transient recognizer glitch mid-session (e.g. "no speech detected"); commit any
+          // interim text first, keep the session open and let the helper start a fresh segment.
+          if (lastInterim.trim()) {
+            commitSegment(lastInterim, 'final segment (committed interim)');
+            lastInterim = '';
+          }
+          LOG('helper recoverable error', el(), msg.code, msg.message || '');
           return;
         }
         LOG('helper error', msg.code, msg.message || '');
