@@ -91,13 +91,6 @@ const PATCHES = [
     find: String.raw`function Fds(e,t,n){let r=n.hybridModelSelector?.[e]?.[sN(t)]?.thinking,i=n.modelCatalog?.[e],a=!r&&i?fus(t,i,n.provider)?.thinking:void 0;return r??a??Nls(t)}`,
     replaced: String.raw`function Fds(e,t,n){let r=n.hybridModelSelector?.[e]?.[sN(t)]?.thinking,i=n.modelCatalog?.[e],a=!r&&i?fus(t,i,n.provider)?.thinking:void 0;if(r??a)return r??a;let m=(n.models??[]).find(x=>x&&x.effortLevels&&x.effortLevels.length&&sN(x.id.replace(/\[1m\]$/i,""))===sN(String(t).replace(/\[1m\]$/i,"")));if(m){let o=Els({effortLevels:m.effortLevels,recommended:m.effortLevels.includes("high")?"high":void 0});if(o)return{effort_options:o,description:Cls()}}return Nls(t)}`,
   },
-  {
-    file: 'main',
-    id: 'native-efforts-no-ultracode',
-    what: 'models with an explicit native effortLevels list (gateway models) do not get the injected Ultracode option',
-    find: String.raw`_=TY(t,a.id,e),v={id:a.id,name:p,description:g,thinking:r?Als(_):_,`,
-    replaced: String.raw`_=TY(t,a.id,e),v={id:a.id,name:p,description:g,thinking:r&&!(a.effortLevels?.length)?Als(_):_,`,
-  },
 ];
 
 const missing = Object.entries(files).filter(([, f]) => !fs.existsSync(f));

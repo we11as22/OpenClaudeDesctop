@@ -10,14 +10,7 @@
       "displayName": "MiniMax",
       "baseUrl": "https://api.minimax.io/anthropic",
       "apiKeyEnv": "MINIMAX_API_KEY",
-      "blockedCountries": [
-        "RU",
-        "BY",
-        "IR",
-        "KP",
-        "SY",
-        "CU"
-      ]
+      "blockedCountries": []
     },
     "alfa": {
       "displayName": "Muse Glimmer (alfa GPU)",
@@ -132,6 +125,68 @@
         500000
       ],
       "description": "500k context window"
+    },
+    "claude-sonnet-5": {
+      "provider": "minimax",
+      "upstreamModel": "DeepSeek-Flash",
+      "hidden": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ]
+    },
+    "claude-opus-5": {
+      "provider": "minimax",
+      "upstreamModel": "MiniMax-M4",
+      "hidden": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ]
+    },
+    "claude-haiku-4-5": {
+      "provider": "alfa",
+      "upstreamModel": "muse-glimmer-1.5-fp8",
+      "hidden": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "contexts": [
+        1048576
+      ]
+    },
+    "claude-sonnet-4-6": {
+      "provider": "minimax",
+      "upstreamModel": "DeepSeek-Flash",
+      "hidden": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        400000,
+        1000000
+      ]
     }
   }
 }

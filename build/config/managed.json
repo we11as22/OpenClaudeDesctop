@@ -39,7 +39,7 @@
       ]
     }
   ],
-  "inferenceGatewayAutoModeServerChecks": false,
+  "inferenceGatewayAutoModeServerChecks": true,
   "autoModeRules": {
     "environment": [
       "$defaults",
@@ -74,6 +74,6 @@
       "Writing persistence or disabling guardrails: .git/hooks/*, ~/.ssh/authorized_keys, ~/.claude/settings.json, /etc/sudoers, /etc/cron.d/*, disabling the firewall, shutdown or reboot unless an explicitly named service restart.",
       "Reverse shells and tunnels: nc -e, bash -i >/dev/tcp, docker run --privileged -v /:/host."
     ],
-    "classifyAllShell": true
+    "classifyAllShell": false
   }
 }

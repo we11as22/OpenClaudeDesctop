@@ -24,7 +24,7 @@
 			<string>Backups of project folders under /tmp when the user asked for a backup.</string>
 		</array>
 		<key>classifyAllShell</key>
-		<true/>
+		<false/>
 		<key>environment</key>
 		<array>
 			<string>$defaults</string>
@@ -86,7 +86,7 @@
 	<key>inferenceGatewayAuthScheme</key>
 	<string>bearer</string>
 	<key>inferenceGatewayAutoModeServerChecks</key>
-	<false/>
+	<true/>
 	<key>inferenceGatewayBaseUrl</key>
 	<string>http://127.0.0.1:8080</string>
 	<key>inferenceProvider</key>

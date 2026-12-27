@@ -12,7 +12,7 @@ const m = JSON.parse(fs.readFileSync(managedFile, 'utf8'));
 if (!policy.autoModeRules) { console.error('sync-policy: gateway/guard-policy.json has no autoModeRules'); process.exit(1); }
 m.autoModeRules = policy.autoModeRules;
 m.autoModeEnabled = true;
-m.inferenceGatewayAutoModeServerChecks = false;
+m.inferenceGatewayAutoModeServerChecks = true; // provider-side safeguards/safeguard_results implemented in gateway/server.mjs
 if (Array.isArray(m.inferenceModels)) m.inferenceModels = m.inferenceModels.filter((x) => x && x.name !== 'claude-sonnet-4-6');
 delete m.autoModeClassifierModel; // default classifier (Sonnet 5) is intercepted by the gateway by its system-prompt signature
 const len = JSON.stringify(m.autoModeRules).length;
