@@ -6,7 +6,7 @@ import path from 'node:path';
 import dns from 'node:dns';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { getAccessToken as getOpenAIPlanAccessToken } from './openai-plan-auth.mjs';
+import { getAccessToken as getOpenAIPlanAccessToken, guardedOpenAIFetch } from './openai-plan-auth.mjs';
 
 // Some ISPs hand out dead/poisoned A records for Chinese upstreams (e.g. api.minimax.io -> 62.115.252.x on RU ISPs,
 // and even UDP 8.8.8.8/1.1.1.1 may be hijacked). Resolve listed hosts over DNS-over-HTTPS and pick a reachable IPv4 (TCP 443).
@@ -144,6 +144,12 @@ function normalizeConfig(raw) {
     p.id = id;
     p.baseUrl = String(p.baseUrl || '').replace(/\/+$/, '');
     p.blockedCountries = (Array.isArray(p.blockedCountries) ? p.blockedCountries : []).map((c) => String(c).trim().toUpperCase()).filter(Boolean);
+    try {
+      const _h = new URL(p.baseUrl).hostname.toLowerCase();
+      if (!p.blockedCountries.length && (_h === 'openai.com' || _h.endsWith('.openai.com') || _h === 'chatgpt.com' || _h.endsWith('.chatgpt.com'))) {
+        p.blockedCountries = ['RU', 'BY', 'IR', 'KP', 'SY', 'CU'];
+      }
+    } catch {}
     const _proto = String(p.protocol || 'anthropic').toLowerCase();
     p.protocol = (_proto === 'openai' || _proto === 'responses') ? _proto : 'anthropic';
     p.enabled = p.enabled !== false;
@@ -601,6 +607,10 @@ async function callHaikuJudgeText(messages, opts = {}) {
   const jr = resolveJudgeTarget(policy);
   if (!jr) throw new Error('haiku judge route unavailable');
   const prov = jr.provider;
+  if ((prov.blockedCountries || []).length) {
+    const geo = await geoDecision(getConfig(), prov.id || 'judge', prov, { reqModel: jr.routeId || 'judge', upstreamModel: jr.route.upstreamModel || jr.routeId || 'judge', routeId: jr.routeId || 'judge' });
+    if (!geo.allowed) throw new Error(geo.message || 'judge provider blocked by region');
+  }
   const k = keys();
   const keyVal = prov.apiKeyEnv ? (k[prov.apiKeyEnv] || '') : '';
   const base = String(prov.baseUrl || '').replace(/\/+$/, '');
@@ -987,11 +997,14 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
   const headers = { 'content-type': 'application/json', accept: 'text/event-stream', authorization: 'Bearer ' + accessToken };
   let upstream;
   try {
-    upstream = await fetch(provider.baseUrl + '/responses', { method: 'POST', headers, body: JSON.stringify(rReq) });
+    upstream = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers, body: JSON.stringify(rReq) }, log);
   } catch (e) {
+    const emsg = String(e && e.message || e);
     log('ERR', short(e, 300), 'provider=' + providerId, 'proto=responses');
+    if (/not available from your region/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 403, errBody('permission_error', emsg)); }
+    if (/Region check unavailable|no valid country|Refusing/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 503, errBody('api_error', emsg)); }
     if (roleRetry) return { retry: true, status: 502, reason: short(e, 120) };
-    if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e)));
+    if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream fetch failed: ' + emsg));
     return { ok: false };
   }
   log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=responses');

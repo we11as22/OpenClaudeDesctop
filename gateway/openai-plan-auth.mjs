@@ -127,11 +127,31 @@ export async function assertRegionAllowed(logger) {
   log('GEO-OK', 'provider=openai-plan country=' + country + ' ip=' + (ip || '?'));
 }
 
+
+const OPENAI_HOSTS = new Set(['api.openai.com', 'auth.openai.com']);
+
+// The ONLY way this module (and the gateway) may talk to OpenAI: HTTPS to an allowlisted OpenAI host,
+// preceded by a fresh fail-closed region check (no cache) right before the request, never following
+// redirects. Every authorize / token / refresh / discovery / JWKS / models / responses call goes through it.
+export async function guardedOpenAIFetch(url, options = {}, logger) {
+  let u;
+  try { u = new URL(String(url)); } catch { throw new Error('Invalid OpenAI URL'); }
+  if (u.protocol !== 'https:') throw new Error('Refusing non-HTTPS request to ' + u.host);
+  if (!OPENAI_HOSTS.has(u.hostname.toLowerCase())) throw new Error('Refusing request to non-OpenAI endpoint: ' + u.host);
+  await assertRegionAllowed(logger);
+  const res = await fetch(u.toString(), { ...options, redirect: 'manual' });
+  if (res.status >= 300 && res.status < 400) {
+    try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch {}
+    throw new Error('OpenAI endpoint ' + u.host + u.pathname + ' returned redirect HTTP ' + res.status + '; refusing to follow');
+  }
+  return res;
+}
+
 let discoveryCache = null;
 async function getDiscovery() {
   if (discoveryCache) return discoveryCache;
   await assertRegionAllowed();
-  const r = await fetch(DISCOVERY_URL, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+  const r = await guardedOpenAIFetch(DISCOVERY_URL, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
   if (!r.ok) throw new Error('OIDC discovery HTTP ' + r.status);
   const j = await r.json();
   discoveryCache = {
@@ -148,7 +168,7 @@ async function verifyIdToken(idToken, { clientId, nonce }) {
   if (!jwt) throw new Error('invalid id_token (not a JWT)');
   if (!jwt.header || !jwt.header.kid || String(jwt.header.alg || '') !== 'RS256') throw new Error('invalid id_token header');
   const jwksUrl = disc.jwks_uri || (AUTH_HOST + '/.well-known/jwks.json');
-  const r = await fetch(jwksUrl, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+  const r = await guardedOpenAIFetch(jwksUrl, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
   if (!r.ok) throw new Error('JWKS HTTP ' + r.status);
   const jwks = await r.json();
   const keys = Array.isArray(jwks && jwks.keys) ? jwks.keys : [];
@@ -183,7 +203,6 @@ function parseTokenError(status, text) {
 let refreshInFlight = null;
 
 async function doRefresh(rec, logger) {
-  await assertRegionAllowed(logger || undefined);
   if (!rec.refresh_token || !rec.client_id) {
     throw new Error('OpenAI plan: no refresh token saved; run: node gateway/openai-plan-auth.mjs login');
   }
@@ -193,11 +212,11 @@ async function doRefresh(rec, logger) {
     refresh_token: rec.refresh_token,
     resource: RESOURCE,
   });
-  const r = await fetch(TOKEN_URL, {
+  const r = await guardedOpenAIFetch(TOKEN_URL, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
     body: body.toString(),
-  });
+  }, logger);
   if (!r.ok) {
     const text = await r.text().catch(() => '');
     throw new Error('OpenAI plan token refresh failed: ' + parseTokenError(r.status, text));
@@ -301,6 +320,7 @@ export async function login(opts = {}) {
     server.listen(REDIRECT_PORT, '127.0.0.1', resolve);
   });
 
+  await assertRegionAllowed();
   console.log('Open this URL in your browser (also trying to open it automatically):');
   console.log(authUrl.toString());
   try {
@@ -338,8 +358,7 @@ export async function login(opts = {}) {
     redirect_uri: redirectUri,
     resource: RESOURCE,
   });
-  await assertRegionAllowed();
-  const tr = await fetch(TOKEN_URL, {
+  const tr = await guardedOpenAIFetch(TOKEN_URL, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
     body: tokenBody.toString(),
@@ -386,7 +405,7 @@ export async function logout() {
       const disc = await getDiscovery();
       const rev = disc.revocation_endpoint || (AUTH_HOST + '/api/accounts/oauth/revoke');
       const body = new URLSearchParams({ token: rec.refresh_token, token_type_hint: 'refresh_token', client_id: rec.client_id });
-      const r = await fetch(rev, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: body.toString() });
+      const r = await guardedOpenAIFetch(rev, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: body.toString() });
       revoked = r.ok;
       if (!r.ok) note = 'revocation HTTP ' + r.status;
     } catch (e) { note = String(e && e.message || e); }
@@ -407,7 +426,7 @@ export async function logout() {
 export async function listModels() {
   await assertRegionAllowed();
   const token = await getAccessToken((...a) => console.error(...a));
-  const r = await fetch('https://api.openai.com/v1/models', { headers: { authorization: 'Bearer ' + token, accept: 'application/json' }, signal: AbortSignal.timeout(30000) });
+  const r = await guardedOpenAIFetch('https://api.openai.com/v1/models', { headers: { authorization: 'Bearer ' + token, accept: 'application/json' }, signal: AbortSignal.timeout(30000) });
   if (!r.ok) {
     const text = await r.text().catch(() => '');
     throw new Error('GET /v1/models failed: ' + parseTokenError(r.status, text));
