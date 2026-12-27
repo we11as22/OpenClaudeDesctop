@@ -1333,6 +1333,12 @@ async function handle(req, res) {
   try { for await (const chunk of req) body += chunk; } catch { try { res.destroy(); } catch {} return; }
 
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' }); return res.end(); }
+  // Plain health endpoint: the Cowork guest probes GET / (and tools may hit /health) to decide the API is reachable.
+  if ((req.method === 'GET' || req.method === 'HEAD') && (url.pathname === '/' || url.pathname === '/health' || url.pathname === '/healthz')) {
+    const payload = JSON.stringify({ ok: true, service: 'oap-gateway' });
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
+    return res.end(req.method === 'HEAD' ? undefined : payload);
+  }
   if (req.method === 'GET' && /\/v1\/models/.test(url.pathname)) {
     const cfg = getConfig();
     const k = keys();
