@@ -407,6 +407,12 @@ node gateway/openai-plan-auth.mjs logout    # revoke refresh token and clear tok
 - The gateway always talks only to `https://api.openai.com/v1/responses` (never `chatgpt.com/backend-api`), as the SiWC docs require.
 - Every OpenAI request (Responses, token exchange, refresh, OIDC discovery/JWKS, models list, logout revocation) goes through one guarded fetch: HTTPS-only, host allowlist (`api.openai.com`, `auth.openai.com`), no redirect following, and a fresh fail-closed region check immediately before the request (no cache). Any provider whose baseUrl points at an OpenAI/ChatGPT host gets the same default `blockedCountries` automatically, and the haiku judge path is region-checked too. A dropped VPN therefore makes the very next request fail locally instead of reaching OpenAI; keep the VPN on while the browser consent page is open (browser traffic itself is outside the gateway).
 
+### 3.2 Firewall + route consistency for OpenAI/Grok
+
+- System firewall: macOS pf anchor oap/ai-block (installed by guard/firewall-ai-block-install.sh as root) resolves api.openai.com, auth.openai.com, api.grok.com and api.x.ai to Cloudflare IPv4 addresses (only Cloudflare ranges accepted, so poisoned DNS is ignored; table entries are unioned and never dropped), allows outbound traffic to those IPs only on utun* VPN interfaces, and blocks direct egress on any other interface (Wi-Fi/Ethernet/other). A LaunchDaemon (local.oap.ai-firewall, every 60 s) refreshes the anchor with the current utun list and merges new IPs. Other destinations are untouched.
+- Route consistency: before any OpenAI or Grok request (and before opening the authorize URL, token exchange, refresh, models, logout) the route interface for the geo endpoint (ipinfo.io) and for the provider host must both be utunN and must be the same interface; otherwise the request fails closed (403/503) without contacting the provider. This prevents a split-tunnel or a second VPN from making the country check see one exit while the request leaves through another.
+- Two VPNs (personal full-tunnel VPN + corporate VPN routing only internal subnets): public hosts (OpenAI/Grok/ipinfo) stay on the full-tunnel utun; the corporate VPN alone has no default route and cannot carry them on its own.
+
 ## 4. Run the app behind the network guard
 
 ```bash

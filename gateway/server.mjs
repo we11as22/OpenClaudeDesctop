@@ -6,6 +6,7 @@ import path from 'node:path';
 import dns from 'node:dns';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import { getAccessToken as getOpenAIPlanAccessToken, guardedOpenAIFetch } from './openai-plan-auth.mjs';
 
 // Some ISPs hand out dead/poisoned A records for Chinese upstreams (e.g. api.minimax.io -> 62.115.252.x on RU ISPs,
@@ -339,6 +340,15 @@ async function detectGeo(cfg) {
   throw lastErr;
 }
 
+
+function routeIface(host) {
+  try {
+    const out = execFileSync('/sbin/route', ['-n', 'get', host], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+    const m = out.match(/interface:\s*(\S+)/);
+    return m ? m[1] : '';
+  } catch { return ''; }
+}
+
 async function geoDecision(cfg, providerId, provider, ctx) {
   const blocked = provider.blockedCountries || [];
   if (!blocked.length) return { allowed: true, state: 'skip' }; // unrestricted provider (minimax): no geo lookup, same as before
@@ -358,7 +368,26 @@ async function geoDecision(cfg, providerId, provider, ctx) {
     log('GEO-BLOCK', geoTag, 'blocked=[' + blocked.join(',') + ']');
     return { allowed: false, status: 403, type: 'permission_error', state: 'blocked', message: label + ' is not available from your region (' + g.country + ') \u2014 enable VPN and retry' };
   }
-  log('GEO-OK', geoTag);
+  // Route consistency: geo lookup and provider traffic must use the SAME utunN tunnel; otherwise a second
+  // VPN / split tunnel routing only the provider host could bypass the region check. Fail closed.
+  try {
+    const ph = new URL(provider.baseUrl).hostname;
+    const gh = new URL(cfg.geo.endpoint).hostname;
+    const pi = routeIface(ph);
+    const gi = routeIface(gh);
+    if (!/^utun\d+$/.test(pi || '') || !/^utun\d+$/.test(gi || '')) {
+      log('ROUTE-BLOCK', who, 'provider_if=' + (pi || 'none'), 'geo_if=' + (gi || 'none'));
+      return { allowed: false, status: 403, type: 'permission_error', state: 'route', message: 'Refusing request to ' + label + ': traffic would leave outside a VPN tunnel (' + (pi || 'no route') + ') \u2014 enable VPN and retry' };
+    }
+    if (pi !== gi) {
+      log('ROUTE-BLOCK', who, 'route mismatch provider_if=' + pi, 'geo_if=' + gi);
+      return { allowed: false, status: 403, type: 'permission_error', state: 'route', message: 'Refusing request to ' + label + ': route mismatch (geo check via ' + gi + ', provider via ' + pi + ') \u2014 disable split-tunnel / second VPN and retry' };
+    }
+  } catch (e) {
+    log('ROUTE-FAIL', who, short(e));
+    return { allowed: false, status: 503, type: 'api_error', state: 'route', message: 'Route check failed \u2014 request to ' + label + ' blocked' };
+  }
+  log('GEO-OK', geoTag, 'route_ok');
   return { allowed: true, state: 'ok' };
 }
 

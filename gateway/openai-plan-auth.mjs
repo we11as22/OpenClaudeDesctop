@@ -17,6 +17,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 export const AUTH_FILE = process.env.OPENAI_PLAN_AUTH_FILE || path.join(DIR, 'openai-plan-auth.json');
@@ -88,6 +89,15 @@ function gatewayGeoConfig() {
   return { endpoint, timeoutMs, blocked };
 }
 
+
+function routeIface(host) {
+  try {
+    const out = execFileSync('/sbin/route', ['-n', 'get', host], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+    const m = out.match(/interface:\s*(\S+)/);
+    return m ? m[1] : '';
+  } catch { return ''; }
+}
+
 // Fail-closed region check, run BEFORE any request to auth.openai.com / api.openai.com (and before
 // opening the browser at the authorize URL). No caching: every OpenAI-touching step re-checks the
 // exit country so a dropped VPN cannot leak a single request to OpenAI from a blocked region.
@@ -124,7 +134,27 @@ export async function assertRegionAllowed(logger) {
     log('GEO-BLOCK', 'provider=openai-plan country=' + country + ' ip=' + (ip || '?') + ' blocked=[' + blocked.join(',') + ']');
     throw new Error('OpenAI (ChatGPT plan) is not available from your region (' + country + ') — enable VPN and retry');
   }
-  log('GEO-OK', 'provider=openai-plan country=' + country + ' ip=' + (ip || '?'));
+  // Geo lookup and OpenAI/auth traffic must use the SAME VPN tunnel (utunN). A split-tunnel or a second
+  // VPN routing only some hosts could make the country check see one exit while the request leaves via another.
+  let geoHost = 'ipinfo.io';
+  try { geoHost = new URL(gatewayGeoConfig().endpoint).hostname; } catch {}
+  const geoIf = routeIface(geoHost);
+  if (!/^utun\d+$/.test(geoIf || '')) {
+    log('ROUTE-BLOCK', 'geo endpoint ' + geoHost + ' route=' + (geoIf || 'none') + ' (not a VPN utun interface)');
+    throw new Error('Refusing OpenAI request: VPN is not the active route (traffic would leave via ' + (geoIf || 'unknown') + ')');
+  }
+  for (const h of ['api.openai.com', 'auth.openai.com']) {
+    const it = routeIface(h);
+    if (!/^utun\d+$/.test(it || '')) {
+      log('ROUTE-BLOCK', h + ' route=' + (it || 'none') + ' (not a VPN utun interface)');
+      throw new Error('Refusing OpenAI request: route to ' + h + ' goes via ' + (it || 'unknown') + ', not a VPN tunnel');
+    }
+    if (it !== geoIf) {
+      log('ROUTE-BLOCK', 'route mismatch geo=' + geoIf + ' ' + h + '=' + it);
+      throw new Error('Refusing OpenAI request: route mismatch — geo check uses ' + geoIf + ', ' + h + ' uses ' + it + ' (disable split-tunnel / second VPN and retry)');
+    }
+  }
+  log('GEO-OK', 'provider=openai-plan country=' + country + ' ip=' + (ip || '?') + ' iface=' + geoIf);
 }
 
 
