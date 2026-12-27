@@ -9,6 +9,37 @@ const LOG = (...a) => { try { console.error('[bootstrap]', ...a); } catch {} };
 // E2E env hooks (CLAUDE_E2E_MANAGED_PLIST etc.) only read process.env when this global is true
 try { globalThis.isDeveloperApprovedE2eTestHooksEnabled = true; } catch {}
 
+// ---- defaults when launched directly (Dock/Spotlight) without guard/run.sh or the launcher ----
+try {
+  const localBase = path.resolve(process.resourcesPath, '../../../../..');
+  if (!process.env.CLAUDE_LOCAL_USERDATA && fs.existsSync(path.join(localBase, 'build', 'ud-3p'))) {
+    process.env.CLAUDE_LOCAL_USERDATA = path.join(localBase, 'build', 'ud-3p');
+  }
+  if (!process.env.CLAUDE_LOCAL_MODEL_CONTEXT_MAP) {
+    try {
+      const c = JSON.parse(fs.readFileSync(path.join(localBase, 'gateway', 'providers.json'), 'utf8'));
+      const map = {};
+      for (const [id, r] of Object.entries(c.routes || {})) {
+        const cs = (r.contexts || []).map(Number).filter((x) => Number.isFinite(x) && x > 0);
+        if (cs.length) map[id] = Math.max(...cs);
+      }
+      if (Object.keys(map).length) process.env.CLAUDE_LOCAL_MODEL_CONTEXT_MAP = JSON.stringify(map);
+    } catch {}
+  }
+  const guardUrl = process.env.HTTPS_PROXY || 'http://127.0.0.1:18888';
+  if (!process.env.HTTP_PROXY) process.env.HTTP_PROXY = guardUrl;
+  if (!process.env.HTTPS_PROXY) process.env.HTTPS_PROXY = guardUrl;
+  if (!process.env.ALL_PROXY) process.env.ALL_PROXY = guardUrl;
+  if (!process.env.http_proxy) process.env.http_proxy = guardUrl;
+  if (!process.env.https_proxy) process.env.https_proxy = guardUrl;
+  if (!process.env.all_proxy) process.env.all_proxy = guardUrl;
+  if (!process.env.NO_PROXY) process.env.NO_PROXY = '127.0.0.1,localhost';
+  if (!process.env.no_proxy) process.env.no_proxy = '127.0.0.1,localhost';
+  if (app && app.commandLine && !process.argv.some((a) => String(a).startsWith('--proxy-server'))) {
+    try { app.commandLine.appendSwitch('proxy-server', guardUrl); } catch {}
+  }
+} catch (e) { LOG('defaults init error:', e && e.message); }
+
 // ---- isolated profile (не трогаем ~/Library/Application Support/Claude) ----
 try {
   if (app && typeof app.setPath === 'function') {
@@ -51,8 +82,13 @@ for (const [k, v] of Object.entries(ENV_DEFAULTS)) {
 // loopback URL served by asr/dictation-server.cjs, which pipes PCM to asr/speech-helper
 // (SFSpeechRecognizer, requiresOnDeviceRecognition = true).
 try {
-  // assemble.sh copies asr/ to Claude.app/Contents/Resources/asr; override with CLAUDE_LOCAL_ASR_DIR for dev runs.
-  const asrDir = process.env.CLAUDE_LOCAL_ASR_DIR || path.join(process.resourcesPath, 'asr');
+  // assemble.sh copies asr/ to Claude.app/Contents/Resources/asr; override with CLAUDE_LOCAL_ASR_DIR
+  // for dev runs. When the app is run from a build tree that has no copied asr/, fall back to <repo>/asr.
+  const bundledAsrDir = path.join(process.resourcesPath, 'asr');
+  const asrDir = process.env.CLAUDE_LOCAL_ASR_DIR
+    || (fs.existsSync(path.join(bundledAsrDir, 'dictation-server.cjs'))
+      ? bundledAsrDir
+      : path.join(path.resolve(process.resourcesPath, '../../../../..'), 'asr'));
   const asrPort = parseInt(process.env.CLAUDE_LOCAL_ASR_PORT || '18099', 10);
   const { WebSocketServer } = require('ws');
   const asr = require(path.join(asrDir, 'dictation-server.cjs'));

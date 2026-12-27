@@ -58,7 +58,7 @@ This repository contains **only our own glue code, configuration templates and i
 | `scripts/apply-config.sh` | Renders `build/config/managed.local.{json,plist}` from the tracked templates |
 | `scripts/verify.sh` | Static hygiene checks (no secrets, no tracked artifacts, syntax/lint) |
 | `gateway/` | `server.mjs`, `providers.json`, `keys.env.example` |
-| `guard/` | `guard.mjs`, `run.sh`, `README.md` |
+| `guard/` | `guard.mjs`, `run.sh`, `launch-app.sh` (LaunchServices/TCC launch), `launcher.c` (optional Dock bundle), `README.md` |
 | `search/` | `search-mcp.mjs`, `search.mjs`, `README.md` |
 | `asr/` | `speech-helper.swift`, `dictation-server.cjs`, `helper-Info.plist`, `disclaim-spawn.c`, `mock-helper.cjs`, `test-client.cjs` |
 | `build/assemble.sh` | Builds `build/app/Claude.app` from Electron + `app.asar` + DMG parts |
@@ -403,6 +403,27 @@ Smoke test: `curl -s http://127.0.0.1:8080/v1/models` → `{"data":[{"id":"deeps
 - Loopback (gateway, search, dictation) is never proxied (`NO_PROXY`). Stop the guard with `kill "$(cat guard/guard.pid)"`; restart it after changing the policy (a live guard is reused).
 - The profile (`build/ud`) is isolated from a real `~/Library/Application Support/Claude`.
 
+### 4.1 Dock launcher (`guard/launch-app.sh` + `guard/launcher.c`)
+
+`run.sh` execs the binary directly, so macOS TCC attributes Microphone / Speech Recognition / Screen Recording / Accessibility to whatever terminal started it. For everyday use open the app through LaunchServices instead:
+
+```bash
+./guard/launch-app.sh
+```
+
+It starts the gateway (`:8080`, if not already listening) and the guard (`:18888`, if not already listening), then runs `open -n -a build/app/Claude.app --env ... --proxy-server=http://127.0.0.1:18888`. TCC prompts and grants stay attached to `Claude.app`. Also set `CLAUDE_LOCAL_USERDATA` (default `build/ud-3p`), `CLAUDE_LOCAL_MODEL_CONTEXT_MAP`, and the proxy variables. The proxy variables are also set by default inside `bootstrap.js` when the app is launched directly; with no `CLAUDE_LOCAL_USERDATA` it then uses `build/ud-3p` if that directory exists.
+
+`guard/launcher.c` is the optional tiny bundle that sits in `/Applications/Claude Code.app` so the Dock icon runs `guard/launch-app.sh`:
+
+```bash
+APP="/Applications/Claude Code.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+clang -O2 -DCLAUDE_LOCAL_BASE='"/Users/<user>/OpenClaudeDesctop"' guard/launcher.c -o "$APP/Contents/MacOS/Claude"
+# Contents/Info.plist: CFBundleExecutable=Claude, CFBundleIdentifier=local.oap.claude-launcher,
+# CFBundleName/CFBundleDisplayName="Claude Code", CFBundlePackageType=APPL,
+# CFBundleIconFile=electron.icns (+ copy an .icns into Contents/Resources)
+```
+
 See [guard/README.md](guard/README.md) for the full policy description.
 
 ## 5. Web search MCP
@@ -474,7 +495,7 @@ Subagents & roles: model discovery fills `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_
 | Feature | Status in 3p mode | Notes |
 |---|---|---|
 | **Code tab / terminal** | Works | Embedded Claude Code harness. Needs the Claude Code CLI binary: preseed per `PLAN.md` §12 (e.g. `Claude.app/Contents/Resources/preseed/claude-code/darwin-arm64.zst` and/or `userData/claude-code/<sha256>/`) because the guard denies `downloads.claude.ai`. Terminal sessions use bundled `node-pty`; `assemble.sh` keeps `spawn-helper` executable and re-signs it. |
-| **Local dictation** | Works (offline) | `asr/` helper uses `SFSpeechRecognizer` with `requiresOnDeviceRecognition = true`; loopback WebSocket `ws://127.0.0.1:18099/user/dictation/stream` (subprotocol `claude.dictation.v1`). TCC prompts for Microphone/Speech Recognition on first use (attributed to `SpeechHelper.app` via `disclaim-spawn`). Language: system, `--language` from the webview, or `CLAUDE_LOCAL_ASR_LOCALE`. Set `dictationEnabled:false` to turn off. Env: `CLAUDE_LOCAL_ASR_DIR` (default `Resources/asr`), `CLAUDE_LOCAL_ASR_PORT` (18099), `CLAUDE_LOCAL_DICTATION_DEBUG=1`. |
+| **Local dictation** | Works (offline) | `asr/` helper uses `SFSpeechRecognizer` with `requiresOnDeviceRecognition = true`; loopback WebSocket `ws://127.0.0.1:18099/user/dictation/stream` (subprotocol `claude.dictation.v1`). Pauses: the on-device recognizer restarts its hypothesis without a `final`/`error`; `dictation-server.cjs` detects the restart and commits the previous phrase (`TranscriptText`+`TranscriptEndpoint`) before showing the next one, so text spoken before a pause is kept. TCC prompts for Microphone/Speech Recognition on first use (attributed to `SpeechHelper.app` via `disclaim-spawn`). Language: system, `--language` from the webview, or `CLAUDE_LOCAL_ASR_LOCALE`. Set `dictationEnabled:false` to turn off. Env: `CLAUDE_LOCAL_ASR_DIR` (default `Resources/asr`, falls back to `<repo>/asr`), `CLAUDE_LOCAL_ASR_PORT` (18099), `CLAUDE_LOCAL_DICTATION_DEBUG=1`. |
 | **Computer use** | Not available natively | Stock computer use is 1p-only. Use a third-party computer-use MCP server (local stdio MCP servers work in 3p) with a vision model behind the gateway. The DMG's `computer_use.node`/`app-cu-helper` are present in the bundle but not wired in 3p. |
 | **Built-in browser** | Works, filtered | `builtinBrowserEnabled: true`; general web is allowed, Anthropic/telemetry hosts are denied by the guard. Set `false` to disable. |
 | **Cowork (Claude-tab tasks / Linux VM)** | Optional | Requires the VM bundle (`sources/vm-bundle/<sha>`, ~1.4 GB) and `smol-bin.arm64.img` from the DMG, preseeded per `PLAN.md` §12. Without them the VM cannot boot while Anthropic hosts are blocked and the Claude tab falls back to chat. VM traffic does not go through the Electron proxy. |
