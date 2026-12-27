@@ -39,3 +39,4 @@ build/asar-src/*
 # Dependencies / OS noise
 node_modules/
 .DS_Store
+gateway/openai-plan-auth.json

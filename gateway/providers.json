@@ -1,7 +1,7 @@
 {
   "geo": {
     "endpoint": "https://ipinfo.io/json",
-    "cacheTtlSec": 300,
+    "cacheTtlSec": 0,
     "timeoutMs": 6000
   },
   "defaultRoute": "deepseek-flash",
@@ -33,16 +33,33 @@
         "SY",
         "CU"
       ]
+    },
+    "openai-plan": {
+      "displayName": "OpenAI (ChatGPT plan)",
+      "baseUrl": "https://api.openai.com/v1",
+      "protocol": "responses",
+      "auth": "openai-plan",
+      "blockedCountries": [
+        "RU",
+        "BY",
+        "IR",
+        "KP",
+        "SY",
+        "CU"
+      ]
     }
   },
   "roles": {
     "tiers": {
       "opus": [
-        "minimax-m4"
+        "minimax-m4",
+        "gpt-6.3-astra",
+        "gpt-6.2-sol"
       ],
       "sonnet": [
         "deepseek-flash",
-        "grok-4.7"
+        "grok-4.7",
+        "gpt-6.1-terra"
       ],
       "haiku": [
         "muse-glimmer-1.5-fp8"
@@ -187,6 +204,82 @@
         400000,
         1000000
       ]
+    },
+    "gpt-6.3-astra": {
+      "provider": "openai-plan",
+      "upstreamModel": "gpt-6.3-astra",
+      "label": "GPT-6.3 Astra",
+      "maxEffort": "max",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        1000000
+      ],
+      "description": "1M context window",
+      "supports1m": true,
+      "prefer1m": true
+    },
+    "gpt-6.2-sol": {
+      "provider": "openai-plan",
+      "upstreamModel": "gpt-6.2-sol",
+      "label": "GPT-6.2 Sol",
+      "maxEffort": "max",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        1000000
+      ],
+      "description": "1M context window",
+      "supports1m": true,
+      "prefer1m": true
+    },
+    "gpt-6.1-terra": {
+      "provider": "openai-plan",
+      "upstreamModel": "gpt-6.1-terra",
+      "label": "GPT-6.1 Terra",
+      "maxEffort": "max",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        1000000
+      ],
+      "description": "1M context window",
+      "supports1m": true,
+      "prefer1m": true
+    },
+    "gpt-6.1-tera": {
+      "provider": "openai-plan",
+      "upstreamModel": "gpt-6.1-terra",
+      "hidden": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "contexts": [
+        1000000
+      ],
+      "description": "1M context window",
+      "maxEffort": "max",
+      "supports1m": true,
+      "prefer1m": true
     }
   }
 }

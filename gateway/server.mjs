@@ -6,6 +6,7 @@ import path from 'node:path';
 import dns from 'node:dns';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { getAccessToken as getOpenAIPlanAccessToken } from './openai-plan-auth.mjs';
 
 // Some ISPs hand out dead/poisoned A records for Chinese upstreams (e.g. api.minimax.io -> 62.115.252.x on RU ISPs,
 // and even UDP 8.8.8.8/1.1.1.1 may be hijacked). Resolve listed hosts over DNS-over-HTTPS and pick a reachable IPv4 (TCP 443).
@@ -143,7 +144,8 @@ function normalizeConfig(raw) {
     p.id = id;
     p.baseUrl = String(p.baseUrl || '').replace(/\/+$/, '');
     p.blockedCountries = (Array.isArray(p.blockedCountries) ? p.blockedCountries : []).map((c) => String(c).trim().toUpperCase()).filter(Boolean);
-    p.protocol = String(p.protocol || 'anthropic').toLowerCase() === 'openai' ? 'openai' : 'anthropic';
+    const _proto = String(p.protocol || 'anthropic').toLowerCase();
+    p.protocol = (_proto === 'openai' || _proto === 'responses') ? _proto : 'anthropic';
     p.enabled = p.enabled !== false;
     p.keyOptional = p.keyOptional === true;
   }
@@ -891,6 +893,327 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
   return { ok: true };
 }
 
+function anthropicToResponses(body, upstreamModel, allowedEfforts) {
+  // Anthropic /v1/messages -> OpenAI Responses API (ChatGPT plan flow: store:false + stream:true mandatory).
+  // See https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+  const instructionsParts = [];
+  if (typeof body.system === 'string') { if (body.system.trim()) instructionsParts.push(body.system); }
+  else if (Array.isArray(body.system)) {
+    const instr = body.system.map((b) => (typeof b === 'string' ? b : (b && b.type === 'text' ? String(b.text || '') : ''))).filter(Boolean).join('\n\n');
+    if (instr.trim()) instructionsParts.push(instr);
+  }
+  const input = [];
+  // Function/custom tools: this flow wants them grouped in namespaces or supplied as additional_tools input items.
+  const tools = (Array.isArray(body.tools) ? body.tools : [])
+    .filter((tl) => tl && typeof tl === 'object' && tl.name && !tl.type)
+    .map((tl) => ({
+      type: 'function',
+      name: String(tl.name),
+      description: String(tl.description || ''),
+      parameters: (tl.input_schema && typeof tl.input_schema === 'object') ? tl.input_schema : { type: 'object', properties: {} },
+    }));
+  if (tools.length) input.push({ type: 'additional_tools', role: 'developer', tools });
+  const inMsgs = Array.isArray(body.messages) ? body.messages : [];
+  for (const m of inMsgs) {
+    if (!m || typeof m !== 'object') continue;
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    const content = m.content;
+    if (role === 'assistant') {
+      if (typeof content === 'string') { if (content) input.push({ role: 'assistant', content }); continue; }
+      const blocks = Array.isArray(content) ? content : [];
+      const textOut = blocks.filter((b) => b && b.type === 'text').map((b) => String(b.text || '')).join('');
+      if (textOut) input.push({ role: 'assistant', content: textOut });
+      for (const b of blocks) {
+        if (!b || b.type !== 'tool_use') continue;
+        const args = b.input === undefined ? '{}' : (typeof b.input === 'string' ? b.input : JSON.stringify(b.input));
+        input.push({ type: 'function_call', call_id: String(b.id || newId('call')), name: String(b.name || ''), arguments: args });
+      }
+      continue;
+    }
+    if (typeof content === 'string') { if (content) input.push({ role: 'user', content }); continue; }
+    const blocks = Array.isArray(content) ? content : [];
+    const parts = [];
+    let hasImage = false;
+    for (const b of blocks) {
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'tool_result') {
+        input.push({ type: 'function_call_output', call_id: String(b.tool_use_id || ''), output: flattenText(b.content) });
+      } else if (b.type === 'text') {
+        if (b.text) parts.push({ type: 'input_text', text: String(b.text) });
+      } else if (b.type === 'image' && b.source) {
+        if (b.source.type === 'base64' && b.source.data) { parts.push({ type: 'input_image', image_url: 'data:' + (b.source.media_type || 'image/png') + ';base64,' + b.source.data }); hasImage = true; }
+        else if (b.source.type === 'url' && b.source.url) { parts.push({ type: 'input_image', image_url: b.source.url }); hasImage = true; }
+      }
+    }
+    if (parts.length) {
+      if (!hasImage) input.push({ role: 'user', content: parts.map((p) => p.text || '').join('\n') });
+      else input.push({ role: 'user', content: parts });
+    }
+  }
+  const out = { model: upstreamModel, input, store: false, stream: true };
+  const instr = instructionsParts.join('\n\n');
+  if (instr) out.instructions = instr;
+  const tc = body.tool_choice;
+  if (tools.length && tc && typeof tc === 'object') {
+    if (tc.type === 'auto') out.tool_choice = 'auto';
+    else if (tc.type === 'any') out.tool_choice = 'required';
+    else if (tc.type === 'none') out.tool_choice = 'none';
+    else if (tc.type === 'tool' && tc.name) out.tool_choice = { type: 'function', name: String(tc.name) };
+    if (tc.disable_parallel_tool_use === true) out.parallel_tool_calls = false;
+  }
+  const effortRaw = effortOf(body);
+  const offered = !!effortRaw && effortRaw !== 'none' && effortRaw !== 'off' && effortRaw !== 'disabled';
+  if (offered) {
+    const eff = clampEffort(effortRaw, allowedEfforts);
+    if (eff) out.reasoning = { effort: eff, summary: 'auto' };
+  }
+  return out;
+}
+
+async function handleResponses({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null }) {
+  if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=responses'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
+  // OAuth access token (SiWC). getAccessToken refreshes lazily ONLY here, inside a user-triggered request;
+  // the geo guard in the main handler has already run before dispatch().
+  let accessToken;
+  try { accessToken = await getOpenAIPlanAccessToken(log); }
+  catch (e) {
+    const msg = short(e, 300);
+    log('ERR', 'openai-plan auth:', msg, 'provider=' + providerId);
+    if (roleRetry) return { retry: true, status: 401, reason: msg };
+    return json(res, 401, errBody('authentication_error', String(e && e.message || e)));
+  }
+  const rReq = anthropicToResponses(jsonBody, upstreamModel, routeEfforts);
+  const clientStream = !!jsonBody.stream;
+  const headers = { 'content-type': 'application/json', accept: 'text/event-stream', authorization: 'Bearer ' + accessToken };
+  let upstream;
+  try {
+    upstream = await fetch(provider.baseUrl + '/responses', { method: 'POST', headers, body: JSON.stringify(rReq) });
+  } catch (e) {
+    log('ERR', short(e, 300), 'provider=' + providerId, 'proto=responses');
+    if (roleRetry) return { retry: true, status: 502, reason: short(e, 120) };
+    if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e)));
+    return { ok: false };
+  }
+  log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=responses');
+  if (!upstream.ok) {
+    const errText = await upstream.text().catch(() => '');
+    let code = '', msg = '';
+    try { const ej = JSON.parse(errText); const er = (ej && ej.error) || ej || {}; code = er.code || er.type || ''; msg = er.message || ''; } catch {}
+    log('UPERR', upstream.status, (code ? 'code=' + code : ''), String(msg || errText).slice(0, 320));
+    if (roleRetry && roleFallbackStatus(upstream.status)) return { retry: true, status: upstream.status, reason: 'HTTP ' + upstream.status + (code ? ' ' + code : '') };
+    const text = 'OpenAI plan upstream ' + upstream.status + (code ? ' [' + code + ']' : '') + ': ' + (msg || errText.slice(0, 600));
+    return json(res, upstream.status, errBody('api_error', text));
+  }
+
+  const msgId = 'msg_' + newId('gw');
+  const toolsMap = new Map(); // key -> { key, id, name, args, started, index, emitted }
+  let text = '';
+  let finalResp = null;
+  let completed = false;
+  const decoder = new TextDecoder();
+  let buf = '';
+  let blockIndex = 0;
+  let open = [];
+  let textBlock = null;
+  let thinkingBlock = null;
+  let thinkingText = '';
+
+  const startBlock = (cb) => { const idx = blockIndex++; sseWrite(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: cb }); open.push({ index: idx, type: cb.type }); return idx; };
+  const closeText = () => { if (textBlock !== null) { const tb = open.find((b) => b.index === textBlock); if (tb) { sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: tb.index }); open = open.filter((b) => b.index !== tb.index); } textBlock = null; } };
+  const closeThinking = () => { if (thinkingBlock === null) return; if (clientStream) { const tb = open.find((b) => b.index === thinkingBlock); if (tb) { sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: tb.index, delta: { type: 'signature_delta', signature: tb.sig || fakeSignature() } }); sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: tb.index }); open = open.filter((b) => b.index !== tb.index); } } thinkingBlock = null; };
+  const openBlock = (idx) => open.some((b) => b.index === idx);
+  const ensureToolBlock = (e) => {
+    if (!clientStream || e.started || !e.name) return;
+    if (thinkingBlock !== null) closeThinking();
+    if (textBlock !== null) closeText();
+    const tid = e.id || newId('toolu');
+    e.id = tid;
+    e.index = startBlock({ type: 'tool_use', id: tid, name: e.name, input: {} });
+    e.started = true;
+    if (e.args && e.args.length > e.emitted) {
+      sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: e.index, delta: { type: 'input_json_delta', partial_json: e.args.slice(e.emitted) } });
+      e.emitted = e.args.length;
+    }
+  };
+  const emitThinking = (d) => {
+    if (!d) return;
+    thinkingText += d;
+    if (!clientStream) return;
+    if (thinkingBlock === null) {
+      if (textBlock !== null) closeText();
+      if (open.some((b) => b.type === 'tool_use')) {
+        for (const b of open.slice().sort((a, b) => a.index - b.index)) { try { sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: b.index }); } catch {} }
+        open = [];
+      }
+      thinkingBlock = startBlock({ type: 'thinking', thinking: '', signature: '' });
+      const tb = open.find((b) => b.index === thinkingBlock); if (tb) tb.sig = fakeSignature();
+    }
+    sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: thinkingBlock, delta: { type: 'thinking_delta', thinking: d } });
+  };
+  const emitText = (d) => {
+    if (!d) return;
+    text += d;
+    if (!clientStream) return;
+    if (thinkingBlock !== null) closeThinking();
+    if (textBlock === null) {
+      if (open.some((b) => b.type === 'tool_use')) {
+        for (const b of open.slice().sort((a, b) => a.index - b.index)) { try { sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: b.index }); } catch {} }
+        open = [];
+      }
+      textBlock = startBlock({ type: 'text', text: '' });
+    }
+    sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: textBlock, delta: { type: 'text_delta', text: d } });
+  };
+  const getTool = (key, id, name) => {
+    let e = toolsMap.get(key);
+    if (!e) { e = { key, id: id || '', name: name || '', args: '', started: false, index: -1, emitted: 0 }; toolsMap.set(key, e); }
+    else { if (!e.id && id) e.id = id; if (!e.name && name) e.name = name; }
+    return e;
+  };
+  const handleEvent = (ev) => {
+    const t = ev && typeof ev.type === 'string' ? ev.type : '';
+    if (!t) return;
+    if (t === 'response.reasoning_summary_text.delta' || t === 'response.reasoning_text.delta') { emitThinking(String(ev.delta || '')); return; }
+    if ((t === 'response.reasoning_summary_text.done' || t === 'response.reasoning_text.done') && !thinkingText) { emitThinking(String(ev.text || '')); return; }
+    if (t === 'response.output_text.delta') { emitText(String(ev.delta || '')); return; }
+    if (t === 'response.output_item.added') {
+      const item = ev.item || {};
+      if (item.type === 'function_call') {
+        const key = item.id || ev.item_id || ('idx:' + String(ev.output_index));
+        const e = getTool(key, item.call_id || item.id || '', item.name || '');
+        if (typeof item.arguments === 'string' && item.arguments && !e.args) e.args = item.arguments;
+        ensureToolBlock(e);
+      }
+      return;
+    }
+    if (t === 'response.function_call_arguments.delta') {
+      const key = ev.item_id || ('idx:' + String(ev.output_index));
+      const e = toolsMap.get(key) || getTool(key, ev.call_id || '', ev.name || '');
+      const d = String(ev.delta || '');
+      if (!d) return;
+      e.args += d;
+      if (clientStream && e.started && openBlock(e.index)) {
+        sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: e.index, delta: { type: 'input_json_delta', partial_json: d } });
+        e.emitted = e.args.length;
+      }
+      return;
+    }
+    if (t === 'response.function_call_arguments.done') {
+      const key = ev.item_id || ('idx:' + String(ev.output_index));
+      const e = toolsMap.get(key) || getTool(key, ev.call_id || '', ev.name || '');
+      if (typeof ev.arguments === 'string' && ev.arguments && !e.args) e.args = ev.arguments;
+      ensureToolBlock(e);
+      return;
+    }
+    if (t === 'response.output_item.done') {
+      const item = ev.item || {};
+      if (item.type === 'function_call') {
+        const key = item.id || ('idx:' + String(ev.output_index));
+        const e = getTool(key, item.call_id || item.id || '', item.name || '');
+        if (typeof item.arguments === 'string' && item.arguments && !e.args) e.args = item.arguments;
+        ensureToolBlock(e);
+      }
+      return;
+    }
+    if (t === 'response.completed' || t === 'response.incomplete') { finalResp = ev.response || {}; completed = true; return; }
+    if (t === 'response.failed' || t === 'error') {
+      const er = (ev.response && ev.response.error) || ev.error || ev;
+      throw new Error('responses ' + (er.code || 'error') + ': ' + (er.message || short(er, 200)));
+    }
+  };
+  const processFrame = (raw) => {
+    const lines = raw.split(/\r?\n/);
+    let dataStr = '';
+    for (const l of lines) if (l.startsWith('data:')) dataStr += (dataStr ? '\n' : '') + l.slice(5).trimStart();
+    if (!dataStr) return false;
+    if (dataStr === '[DONE]') return true;
+    let ev; try { ev = JSON.parse(dataStr); } catch { return false; }
+    handleEvent(ev);
+    return completed;
+  };
+
+  if (clientStream) {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    sseWrite(res, 'message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+  }
+  try {
+    if (upstream.body) {
+      for await (const chunk of upstream.body) {
+        buf += decoder.decode(chunk, { stream: true });
+        let sep;
+        while ((sep = buf.search(/\r?\n\r?\n/)) !== -1) {
+          const raw = buf.slice(0, sep);
+          buf = buf.slice(sep + (buf[sep] === '\r' ? 4 : 2));
+          if (processFrame(raw)) break;
+        }
+        if (completed) break;
+      }
+    }
+    if (!completed) {
+      buf += decoder.decode();
+      if (buf.trim()) { for (const raw of buf.split(/\r?\n\r?\n/)) if (processFrame(raw)) break; }
+    }
+    if (!completed) throw new Error('responses stream ended without response.completed');
+  } catch (e) {
+    log('ERR', short(e, 300), 'provider=' + providerId, 'proto=responses');
+    if (roleRetry && !res.headersSent) return { retry: true, status: 502, reason: short(e, 120) };
+    if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream responses error: ' + short(e, 250)));
+    try { sseWrite(res, 'error', errBody('api_error', 'upstream stream error: ' + short(e, 200))); } catch {}
+    try { res.end(); } catch {}
+    log('DONE', 500, 'provider=' + providerId, 'proto=responses', 'stream_error');
+    return { ok: false };
+  }
+
+  const toolEntries = [...toolsMap.values()];
+  const hasTool = toolEntries.length > 0;
+  const status = finalResp && finalResp.status;
+  const incompleteReason = finalResp && finalResp.incomplete_details && finalResp.incomplete_details.reason;
+  const stopReason = hasTool ? 'tool_use' : ((status === 'incomplete' && /max_output_tokens|max_tokens/i.test(String(incompleteReason || ''))) ? 'max_tokens' : 'end_turn');
+  const usageRaw = (finalResp && finalResp.usage) || {};
+  const inTotal = Number(usageRaw.input_tokens || 0) || 0;
+  const cachedTok = Number((usageRaw.input_tokens_details && usageRaw.input_tokens_details.cached_tokens) || 0) || 0;
+  const outTok = Number(usageRaw.output_tokens || 0) || 0;
+  const usage = { input_tokens: Math.max(0, inTotal - cachedTok), output_tokens: outTok, cache_read_input_tokens: cachedTok, cache_creation_input_tokens: 0 };
+
+  if (clientStream) {
+    for (const e of toolEntries) { if (!e.started) ensureToolBlock(e); }
+    closeThinking();
+    if (textBlock !== null) closeText();
+    for (const b of open.slice().sort((a, b) => a.index - b.index)) { try { sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: b.index }); } catch {} }
+    open = [];
+    const deltaOut = { stop_reason: stopReason, stop_sequence: null };
+    if (safeguards) {
+      const toolUses = toolEntries.map((e) => {
+        let input = {}, ok = true;
+        try { input = e.args ? JSON.parse(e.args) : {}; } catch { ok = false; }
+        return { id: e.id || '', name: e.name || 'unknown', input, parseOk: ok };
+      });
+      const truncatedIds = new Set(toolUses.filter((t) => !t.parseOk).map((t) => t.id));
+      for (const t of toolUses) delete t.parseOk;
+      deltaOut.safeguard_results = await buildSafeguardResults(safeguards, toolUses, jsonBody && jsonBody.messages, { truncatedIds });
+    }
+    sseWrite(res, 'message_delta', { type: 'message_delta', delta: deltaOut, usage });
+    sseWrite(res, 'message_stop', { type: 'message_stop' });
+    res.end();
+    log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stream', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'out=' + outTok, 'tool_use=' + toolEntries.length);
+    return { ok: true };
+  }
+
+  const content = [];
+  if (thinkingText) content.push({ type: 'thinking', thinking: thinkingText, signature: fakeSignature() });
+  if (text) content.push({ type: 'text', text });
+  for (const e of toolEntries) content.push({ type: 'tool_use', id: e.id || newId('toolu'), name: e.name || 'unknown', input: parseToolArgs(e.args) });
+  if (!content.length) content.push({ type: 'text', text: '' });
+  const out = { id: msgId, type: 'message', role: 'assistant', model: reqModel || upstreamModel, content, stop_reason: stopReason, stop_sequence: null, usage };
+  if (safeguards) {
+    const toolUses = content.filter((b) => b.type === 'tool_use').map((b) => ({ id: b.id, name: b.name, input: b.input }));
+    out.safeguard_results = await buildSafeguardResults(safeguards, toolUses, jsonBody && jsonBody.messages, {});
+  }
+  json(res, 200, out);
+  log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'out=' + outTok, 'tool_use=' + toolEntries.length);
+  return { ok: true };
+}
+
 async function handleAnthropic({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, body, originalEffort, reqHeaders, roleRetry = false, safeguards = null }) {
   const key = keys[provider.apiKeyEnv || ''] || '';
   if (!key) {
@@ -1497,9 +1820,11 @@ async function handle(req, res) {
       log('DENY', geo.status, geo.type, 'provider=' + providerId, 'model=' + (reqModel || '?'), 'route=' + routeId, 'geo=' + geo.state);
       return json(res, geo.status, errBody(geo.type, geo.message));
     }
-    const dispatch = (a, roleRetry) => (a.provider.protocol === 'openai'
-      ? handleOpenAI({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards })
-      : handleAnthropic({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, body, originalEffort, reqHeaders: req.headers, roleRetry, safeguards }));
+    const dispatch = (a, roleRetry) => {
+      if (a.provider.protocol === 'openai') return handleOpenAI({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards });
+      if (a.provider.protocol === 'responses') return handleResponses({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards });
+      return handleAnthropic({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, body, originalEffort, reqHeaders: req.headers, roleRetry, safeguards });
+    };
     const active = { routeId, route, providerId, provider, upstreamModel };
     let outcome = await dispatch(active, !!roleFallback);
     if (outcome && outcome.retry && roleFallback && !res.headersSent) {

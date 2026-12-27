@@ -389,6 +389,23 @@ node gateway/server.mjs                        # listens on 127.0.0.1:27183
 
 Smoke test: `curl -s http://127.0.0.1:27183/v1/models` → `{"data":[{"id":"deepseek-flash",…}, {"id":"minimax-m4",…}, {"id":"muse-glimmer-1.5-fp8",…}, {"id":"grok-4.7",…}]}`.
 
+### 3.1 OpenAI (ChatGPT plan) provider — Sign in with ChatGPT (SiWC)
+
+OpenAI's **Sign in with ChatGPT** lets open-source / locally hosted apps use the user's ChatGPT plan (Go/Plus/Pro/Business) for eligible Responses API requests without an API key. The gateway implements this for the provider `openai-plan` (`protocol: "responses"`, `https://api.openai.com/v1`).
+
+```bash
+node gateway/openai-plan-auth.mjs login     # browser OAuth (dynamic agent client + PKCE), saves tokens 0600
+node gateway/openai-plan-auth.mjs status    # local only: account, scopes, expiry (no network)
+node gateway/openai-plan-auth.mjs models    # optional: list account model slugs via GET /v1/models
+node gateway/openai-plan-auth.mjs logout    # revoke refresh token and clear tokens
+```
+
+- Credentials live in `gateway/openai-plan-auth.json` (0600, gitignored). Never commit or log them. Tokens are refreshed lazily **only inside a user-triggered model request** when the access token has expired; nothing in the gateway contacts OpenAI at startup, on a timer, or during model discovery (`/v1/models` is served from `providers.json`).
+- Models: `gpt-6.3-astra` (opus), `gpt-6.2-sol` (opus), `gpt-6.1-terra` (sonnet; hidden alias `gpt-6.1-tera`), 1M context, native reasoning levels `low`/`medium`/`high`/`xhigh`/`max` (the reasoning summary is surfaced as a thinking block).
+- Region guard: `openai-plan` carries `blockedCountries` like Grok (`RU,BY,IR,KP,SY,CU`). `geo.cacheTtlSec` is `0`, so every request re-checks the exit country (ipinfo) and fails closed when the check is unavailable; the auth CLI performs the same check before opening the authorize URL and before every OpenAI/auth request (authorize, discovery/JWKS, token exchange, refresh, models, logout). With a blocked region nothing is sent to OpenAI and the browser is not opened.
+- SiWC preview limitations: `store:false` + `stream:true` on every request, no `temperature`/`top_p`/`max_output_tokens`/`metadata` etc.; tools are sent as an `additional_tools` input item; hosted tools (file search, computer use, hosted MCP, tool_search) are unavailable. See https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+- The gateway always talks only to `https://api.openai.com/v1/responses` (never `chatgpt.com/backend-api`), as the SiWC docs require.
+
 ## 4. Run the app behind the network guard
 
 ```bash
