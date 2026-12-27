@@ -39,7 +39,7 @@ This repository contains **only our own glue code, configuration templates and i
 ## What you get
 
 - **Repacked app**: stock Electron 45.8.2 renamed to `Claude.app`, stock Electron `Info.plist` merged with the original's usage strings, a fresh `app.asar` built from the extracted original app plus our `bootstrap.js` (main entry), the original native binaries, the original `ion-dist.asar` for the webview, ad-hoc signed with reduced entitlements.
-- **3p mode without an Anthropic account**: a managed plist (`deploymentMode: "3p"`) points the app at a local Anthropic-compatible gateway (`http://127.0.0.1:8080`); bootstrap disables telemetry/update env switches and enables the local dictation server.
+- **3p mode without an Anthropic account**: a managed plist (`deploymentMode: "3p"`) points the app at a local Anthropic-compatible gateway (`http://127.0.0.1:27183`); bootstrap disables telemetry/update env switches and enables the local dictation server.
 - **Local gateway** (`gateway/server.mjs`): `POST /v1/messages` passthrough with model routing from `providers.json` (MiniMax by default; any Anthropic-compatible provider can be added), SSE streaming passthrough, optional per-provider geo guard, hot reload of `providers.json`.
 - **Network guard** (`guard/guard.mjs` + `run.sh`): local HTTP(S) proxy that launches the app behind it and denies Anthropic/telemetry hosts.
 - **Local dictation** (`asr/`): macOS on-device speech recognition helper (SFSpeechRecognizer) speaking the `claude.dictation.v1` WebSocket protocol on loopback.
@@ -166,7 +166,7 @@ The tracked `build/asar-src/` holds **only** the overlay (`bootstrap.js`, `packa
 
 `build/tools/patch-asar.mjs` then applies 10 idempotent string patches to `build/asar-src-app/.vite/build/index.chunk-hq0lnea9.js` and `build/asar-src-app/.vite/build/managedConfigSchemas.js` (anchored to 19.56994.1; the script exits 1 if a snippet is missing and is a no-op on re-runs):
 
-- `csp-connect-src-asr` — adds `ws://127.0.0.1:<CLAUDE_LOCAL_ASR_PORT or 18099>` to the renderer CSP `connect-src`;
+- `csp-connect-src-asr` — adds `ws://127.0.0.1:<CLAUDE_LOCAL_ASR_PORT or 27184>` to the renderer CSP `connect-src`;
 - `dictation-available-3p` — `dictationAvailable` is true when the managed config sets `dictationEnabled: true` (stock checks for an Anthropic stream credential);
 - `cu-gate-chicago` — `QNr()` returns true (Chicago / computer-use GrowthBook gate);
 - `site-check-PRi` / `site-check-IRi` — PreviewBlocklist site checks return `category0` (fail open) instead of requiring an Anthropic OAuth token;
@@ -235,7 +235,7 @@ Notes:
 ```bash
 cp gateway/keys.env.example gateway/keys.env   # gitignored — put real provider keys here
 # edit gateway/keys.env -> MINIMAX_API_KEY=...
-node gateway/server.mjs                        # listens on 127.0.0.1:8080
+node gateway/server.mjs                        # listens on 127.0.0.1:27183
 ```
 
 **Keys**: `gateway/keys.env` maps provider env names (e.g. `MINIMAX_API_KEY`) to secrets; `providers.json` names the variable via `apiKeyEnv`. Real process environment variables override the file. Never commit `keys.env` — only `keys.env.example` is tracked.
@@ -385,9 +385,9 @@ node gateway/server.mjs                        # listens on 127.0.0.1:8080
 - **Server-side auto-mode safeguards**: on requests with top-level `safeguards: [{type:"dangerous_tool_use", classifier_context:{…}}]` the gateway strips the field before the upstream, has the haiku-role model (`roles.tiers.haiku`, currently Muse) judge every returned `tool_use`, and returns `safeguard_results` (`status.tool_uses[id] = {"type":"evaluated","outcome":"not_flagged"|"flagged","explanation"?}` or `{"type":"unavailable","reason":"timeout"|"error"|"truncated"}` / `{"type":"unsupported"}`) at the top level (non-stream) or inside `message_delta.delta` (stream) with unchanged `tool_use` ids. Logs: `SAFEGUARDS-REQ dangerous_tool_use`, `SAFEGUARDS tools=N flagged=K unavail=U judge=… ms=…`.
 - **Inbound auth**: the gateway does not validate `Authorization`; the managed key only has to be non-empty (placeholder `YOUR_LOCAL_GATEWAY_KEY` is fine). The gateway listens on `127.0.0.1` only.
 - **Geo guard**: for providers with `blockedCountries`, the exit IP country is resolved via `geo.endpoint` before the upstream call; blocked → HTTP 403, geo lookup failure → HTTP 503 (fail-closed). Testing: `GEO_GUARD_MOCK_COUNTRY=DE`, or `GEO_GUARD_DISABLED=1` to bypass.
-- **Env**: `PORT` (8080), `GATEWAY_LOG` (`gateway/gateway.log`), `KEYS_FILE`, `PROVIDERS_FILE`, `MINIMAX_ANTHROPIC_BASE`, `MINIMAX_MODEL` (override MiniMax base/model), `GATEWAY_PUBLIC_DNS_HOSTS` / `GATEWAY_DNS_PINS` / `GATEWAY_DNS_FALLBACK_IPS` (DNS override for broken ISP resolvers).
+- **Env**: `PORT` (27183), `GATEWAY_LOG` (`gateway/gateway.log`), `KEYS_FILE`, `PROVIDERS_FILE`, `MINIMAX_ANTHROPIC_BASE`, `MINIMAX_MODEL` (override MiniMax base/model), `GATEWAY_PUBLIC_DNS_HOSTS` / `GATEWAY_DNS_PINS` / `GATEWAY_DNS_FALLBACK_IPS` (DNS override for broken ISP resolvers).
 
-Smoke test: `curl -s http://127.0.0.1:8080/v1/models` → `{"data":[{"id":"deepseek-flash",…}, {"id":"minimax-m4",…}, {"id":"muse-glimmer-1.5-fp8",…}, {"id":"grok-4.7",…}]}`.
+Smoke test: `curl -s http://127.0.0.1:27183/v1/models` → `{"data":[{"id":"deepseek-flash",…}, {"id":"minimax-m4",…}, {"id":"muse-glimmer-1.5-fp8",…}, {"id":"grok-4.7",…}]}`.
 
 ## 4. Run the app behind the network guard
 
@@ -411,7 +411,7 @@ Smoke test: `curl -s http://127.0.0.1:8080/v1/models` → `{"data":[{"id":"deeps
 ./guard/launch-app.sh
 ```
 
-It starts the gateway (`:8080`, if not already listening) and the guard (`:18888`, if not already listening), then runs `open -n -a build/app/Claude.app --env ... --proxy-server=http://127.0.0.1:18888`. TCC prompts and grants stay attached to `Claude.app`. Also set `CLAUDE_LOCAL_USERDATA` (default `build/ud-3p`), `CLAUDE_LOCAL_MODEL_CONTEXT_MAP`, and the proxy variables. The proxy variables are also set by default inside `bootstrap.js` when the app is launched directly; with no `CLAUDE_LOCAL_USERDATA` it then uses `build/ud-3p` if that directory exists.
+It starts the gateway (`:27183`, if not already listening) and the guard (`:18888`, if not already listening), then runs `open -n -a build/app/Claude.app --env ... --proxy-server=http://127.0.0.1:18888`. TCC prompts and grants stay attached to `Claude.app`. Also set `CLAUDE_LOCAL_USERDATA` (default `build/ud-3p`), `CLAUDE_LOCAL_MODEL_CONTEXT_MAP`, and the proxy variables. The proxy variables are also set by default inside `bootstrap.js` when the app is launched directly; with no `CLAUDE_LOCAL_USERDATA` it then uses `build/ud-3p` if that directory exists.
 
 `guard/launcher.c` is the optional tiny bundle that sits in `/Applications/Claude Code.app` so the Dock icon runs `guard/launch-app.sh`:
 
@@ -448,7 +448,7 @@ Quick test: `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","param
 | `desktopHome` | `"standard"` | Claude tab + Code (`"off"` = Code only) |
 | `isClaudeCodeForDesktopEnabled` | `true` | keep the Code tab |
 | `inferenceProvider` | `"gateway"` | use the local gateway |
-| `inferenceGatewayBaseUrl` | `http://127.0.0.1:8080` | gateway address |
+| `inferenceGatewayBaseUrl` | `http://127.0.0.1:27183` | gateway address |
 | `inferenceCredentialKind` / `inferenceGatewayAuthScheme` | `static` / `bearer` | static bearer credential |
 | `inferenceGatewayApiKey` | `YOUR_LOCAL_GATEWAY_KEY` | placeholder — not validated by the gateway; never put a real provider key here (it lives in `app.asar`/plist) |
 | `inferenceModels` | (not set in the template) | optional static picker override; with `modelDiscoveryEnabled:true` and no list the picker and tier roles come from gateway `GET /v1/models` |
@@ -483,7 +483,7 @@ What `gateway/server.mjs` does:
 
 Verification:
 
-- Direct probe: `curl -s http://127.0.0.1:8080/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -d '{"model":"minimax-m4","max_tokens":200,"tools":[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"messages":[{"role":"user","content":"Run ls -la using Bash"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto","live_cwd":"/tmp","trusted_directories":["/tmp"]}}]}'` → response contains `safeguard_results` with the returned `tool_use` id (`not_flagged`).
+- Direct probe: `curl -s http://127.0.0.1:27183/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -d '{"model":"minimax-m4","max_tokens":200,"tools":[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"messages":[{"role":"user","content":"Run ls -la using Bash"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto","live_cwd":"/tmp","trusted_directories":["/tmp"]}}]}'` → response contains `safeguard_results` with the returned `tool_use` id (`not_flagged`).
 - Real session: `gateway.log` shows `SAFEGUARDS-REQ dangerous_tool_use` then `SAFEGUARDS tools=1 flagged=0 unavail=0 judge=muse-glimmer-1.5-fp8 ms=…`; after the first reply with a tool call, `/status` in Claude Code shows **Auto mode server: Enabled**.
 
 Legacy fallback: requests with the built-in classifier signature (system prompt `security monitor for autonomous AI coding agents`) or `/evaluate_safeguards` are still answered by the gateway forwarding the original prompt unchanged to the same haiku judge (`handleGuardClassifier`, XML `<block>` or `<severity>` as requested); it is used only if a client still sends built-in classifier requests before 16 Feb 2027.
@@ -495,7 +495,7 @@ Subagents & roles: model discovery fills `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_
 | Feature | Status in 3p mode | Notes |
 |---|---|---|
 | **Code tab / terminal** | Works | Embedded Claude Code harness. Needs the Claude Code CLI binary: preseed per `PLAN.md` §12 (e.g. `Claude.app/Contents/Resources/preseed/claude-code/darwin-arm64.zst` and/or `userData/claude-code/<sha256>/`) because the guard denies `downloads.claude.ai`. Terminal sessions use bundled `node-pty`; `assemble.sh` keeps `spawn-helper` executable and re-signs it. |
-| **Local dictation** | Works (offline) | `asr/` helper uses `SFSpeechRecognizer` with `requiresOnDeviceRecognition = true`; loopback WebSocket `ws://127.0.0.1:18099/user/dictation/stream` (subprotocol `claude.dictation.v1`). Pauses: the on-device recognizer restarts its hypothesis without a `final`/`error`; `dictation-server.cjs` detects the restart and commits the previous phrase (`TranscriptText`+`TranscriptEndpoint`) before showing the next one, so text spoken before a pause is kept. TCC prompts for Microphone/Speech Recognition on first use (attributed to `SpeechHelper.app` via `disclaim-spawn`). Language: system, `--language` from the webview, or `CLAUDE_LOCAL_ASR_LOCALE`. Set `dictationEnabled:false` to turn off. Env: `CLAUDE_LOCAL_ASR_DIR` (default `Resources/asr`, falls back to `<repo>/asr`), `CLAUDE_LOCAL_ASR_PORT` (18099), `CLAUDE_LOCAL_DICTATION_DEBUG=1`. |
+| **Local dictation** | Works (offline) | `asr/` helper uses `SFSpeechRecognizer` with `requiresOnDeviceRecognition = true`; loopback WebSocket `ws://127.0.0.1:27184/user/dictation/stream` (subprotocol `claude.dictation.v1`). Pauses: the on-device recognizer restarts its hypothesis without a `final`/`error`; `dictation-server.cjs` detects the restart and commits the previous phrase (`TranscriptText`+`TranscriptEndpoint`) before showing the next one, so text spoken before a pause is kept. TCC prompts for Microphone/Speech Recognition on first use (attributed to `SpeechHelper.app` via `disclaim-spawn`). Language: system, `--language` from the webview, or `CLAUDE_LOCAL_ASR_LOCALE`. Set `dictationEnabled:false` to turn off. Env: `CLAUDE_LOCAL_ASR_DIR` (default `Resources/asr`, falls back to `<repo>/asr`), `CLAUDE_LOCAL_ASR_PORT` (27184), `CLAUDE_LOCAL_DICTATION_DEBUG=1`. |
 | **Computer use** | Not available natively | Stock computer use is 1p-only. Use a third-party computer-use MCP server (local stdio MCP servers work in 3p) with a vision model behind the gateway. The DMG's `computer_use.node`/`app-cu-helper` are present in the bundle but not wired in 3p. |
 | **Built-in browser** | Works, filtered | `builtinBrowserEnabled: true`; general web is allowed, Anthropic/telemetry hosts are denied by the guard. Set `false` to disable. |
 | **Cowork (Claude-tab tasks / Linux VM)** | Optional | Requires the VM bundle (`sources/vm-bundle/<sha>`, ~1.4 GB) and `smol-bin.arm64.img` from the DMG, preseeded per `PLAN.md` §12. Without them the VM cannot boot while Anthropic hosts are blocked and the Claude tab falls back to chat. VM traffic does not go through the Electron proxy. |
@@ -521,7 +521,7 @@ Manual checks after building:
 - [ ] `ls build/app/Claude.app/Contents/Resources` shows `app.asar`, `app.asar.unpacked/`, `ion-dist.asar`, `managed.plist`, `asr/`, `smol-bin.arm64.img`.
 - [ ] `codesign --verify --deep --strict build/app/Claude.app` succeeds; `plutil -lint build/app/Claude.app/Contents/Resources/managed.plist` is OK.
 - [ ] `node build/tools/patch-asar.mjs` reports all 11 patches `already applied` on the built tree.
-- [ ] `curl -s http://127.0.0.1:8080/v1/models` returns the routes in `gateway/providers.json`; `gateway/gateway.log` shows `gateway (routes: …) listening on 127.0.0.1:8080`.
+- [ ] `curl -s http://127.0.0.1:27183/v1/models` returns the routes in `gateway/providers.json`; `gateway/gateway.log` shows `gateway (routes: …) listening on 127.0.0.1:27183`.
 - [ ] Model ping returns HTTP 200 for each route id whose provider has a key (`POST /v1/messages` with `max_tokens: 1`; see `AGENTS.md` §6; skip unkeyed examples such as `grok-4.7`).
 - [ ] Guard tests (§4 / `AGENTS.md` §7): `claude.ai`, `api.anthropic.com`, `sentry.io` via the proxy → 403; `example.com` → 200.
 - [ ] `./guard/run.sh` opens the Claude window with no Anthropic login; `build/m1.log` contains `[bootstrap] managed plist = …/managed.plist` and `asr: local dictation server started`.

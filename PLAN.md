@@ -86,7 +86,7 @@ claude-desktop-local/
 | `desktopHome` | `"off"` — только Code; `"standard"` — вкладка Claude (Unified Claude: чаты+задачи) | старые `chatTabEnabled`/`coworkTabEnabled` заменены на `desktopHome` |
 | `isClaudeCodeForDesktopEnabled` | `true` | оставить Code |
 | `inferenceProvider` | `"gateway"` | свой шлюз |
-| `inferenceGatewayBaseUrl` | `http://127.0.0.1:8080` | адрес шлюза |
+| `inferenceGatewayBaseUrl` | `http://127.0.0.1:27183` | адрес шлюза |
 | `inferenceCredentialKind` | `"static"` | ключ шлюза |
 | `inferenceGatewayApiKey` | `<токен>` | ключ |
 | `inferenceGatewayAuthScheme` | `"bearer"` | схема |
@@ -130,7 +130,7 @@ claude-desktop-local/
 ## 5. Сетевая изоляция (гарантия «ноль Anthropic»)
 
 - Deny-list: `anthropic.com`, `*.anthropic.com`, `claude.ai`, `*.claude.ai`, `claude.com`, `*.claude.com`, `downloads.claude.ai`, `releases.claude.com`, `config.claude.com`, `storage.googleapis.com`, `*.sentry.io`, `*.ingest.sentry.io`, `*.datadoghq.com`, `*.statsig.*`, `featuregates.org`.
-- Allow: шлюз (127.0.0.1:8080), API провайдеров (через шлюз), поиск (127.0.0.1).
+- Allow: шлюз (127.0.0.1:27183), API провайдеров (через шлюз), поиск (127.0.0.1).
 - Механики: (а) прокси-«привратник»: запуск с `--proxy-server=http://127.0.0.1:<port>` + `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`; всё, кроме allow, рвётся и пишется в лог; (б) `session.defaultSession.webRequest.onBeforeRequest` из `bootstrap.js`; (в) опционально `/etc/hosts` (sudo).
 
 **Приёмка M3:** запуск + 10 мин простоя + Code-сессия → в логе привратника ноль запросов к Anthropic; попытки — заблокированы.

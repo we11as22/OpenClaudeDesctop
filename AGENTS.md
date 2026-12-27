@@ -20,7 +20,7 @@ configures (MiniMax by default). The user must supply their own provider API key
 End state on disk:
 
 - `build/app/Claude.app` — ad-hoc signed, managed 3p config, 4 models in the picker, local dictation bundled;
-- `gateway/keys.env` (gitignored) with the user's provider key; `node gateway/server.mjs` listening on `127.0.0.1:8080`;
+- `gateway/keys.env` (gitignored) with the user's provider key; `node gateway/server.mjs` listening on `127.0.0.1:27183`;
 - app launched through `./guard/run.sh` (guard proxy on `127.0.0.1:18888`);
 - every item in §11 "Verification checklist" passes.
 
@@ -296,7 +296,7 @@ Re-run `assemble.sh` after rebuilding the dictation helper, changing the managed
 | `desktopHome` | `"standard"` | Claude tab + Code tab (`"off"` = Code only) |
 | `isClaudeCodeForDesktopEnabled` | `true` | keep the Code tab |
 | `inferenceProvider` | `"gateway"` | use the local gateway |
-| `inferenceGatewayBaseUrl` | `http://127.0.0.1:8080` | gateway address |
+| `inferenceGatewayBaseUrl` | `http://127.0.0.1:27183` | gateway address |
 | `inferenceCredentialKind` / `inferenceGatewayAuthScheme` | `"static"` / `"bearer"` | static bearer credential |
 | `inferenceGatewayApiKey` | placeholder `YOUR_LOCAL_GATEWAY_KEY` | gateway does not validate inbound auth; never put a real key here (it is baked into the app bundle) |
 | `inferenceModels` | (not set in the template) | optional static picker override; with `modelDiscoveryEnabled: true` the picker and role tiers come from gateway `GET /v1/models` |
@@ -352,11 +352,11 @@ in two minified chunks (`index.chunk-hq0lnea9.js`, `managedConfigSchemas.js`). E
   env hooks are read, then sets `CLAUDE_E2E_MANAGED_PLIST` to `Resources/managed.plist` if unset.
 - **Harness kill switches** (only when not already set): `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
   `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_AUTOUPDATER`, `DISABLE_GROWTHBOOK`.
-- **Local dictation**: starts `asr/dictation-server.cjs` on `ws://127.0.0.1:<CLAUDE_LOCAL_ASR_PORT or 18099>/user/dictation/stream`
+- **Local dictation**: starts `asr/dictation-server.cjs` on `ws://127.0.0.1:<CLAUDE_LOCAL_ASR_PORT or 27184>/user/dictation/stream`
   (loads `asr/` from `Resources/asr`, override `CLAUDE_LOCAL_ASR_DIR`); chooses
   `SpeechHelper.app/Contents/MacOS/speech-helper` launched through `disclaim-spawn` when present;
   intercepts `webContents.ipc.handle` for channels containing `Dictation_$_getStreamCredential` and
-  returns `{url: ws://127.0.0.1:18099/…, ticket: 'local-ondevice', maxSeconds: 600}`.
+  returns `{url: ws://127.0.0.1:27184/…, ticket: 'local-ondevice', maxSeconds: 600}`.
 - **Debug probes** (opt-in): `CLAUDE_LOCAL_DICTATION_DEBUG=1` (renderer probes every 3 s),
   `CLAUDE_LOCAL_DICTATION_AUTOCLICK=1`, `CLAUDE_LOCAL_DICTATION_WS_TEST=1`.
 - Finally `require('./.vite/build/launcher.js')` — the original entry point.
@@ -365,7 +365,7 @@ in two minified chunks (`index.chunk-hq0lnea9.js`, `managedConfigSchemas.js`). E
 
 | Patch id | Where (minified symbol) | Change | Why |
 |---|---|---|---|
-| `csp-connect-src-asr` | CSP builder (near `previewsFromMirror`) | adds `i.get("connect-src").add("ws://127.0.0.1:"+(process.env.CLAUDE_LOCAL_ASR_PORT\|\|"18099"))` | lets the renderer open the local dictation WebSocket under the app CSP |
+| `csp-connect-src-asr` | CSP builder (near `previewsFromMirror`) | adds `i.get("connect-src").add("ws://127.0.0.1:"+(process.env.CLAUDE_LOCAL_ASR_PORT\|\|"27184"))` | lets the renderer open the local dictation WebSocket under the app CSP |
 | `dictation-available-3p` | managed renderer config projection, field `dictationAvailable` | `xzt(e)!==null` → `e.dictation?.enabled===!0 \|\| xzt(e)!==null` | shows the Dictate button in 3p when `dictationEnabled: true` (stock checks for an Anthropic stream credential) |
 | `cu-gate-chicago` | `function QNr()` inside the Chicago (Cowork/computer-use) GrowthBook gate `mk()` | `return!1` → `return!0` | opens the gate without Anthropic feature-flag answers |
 | `site-check-PRi` | `async function PRi(...)` — PreviewBlocklist per-site classification | early `return{category:"category0",org_policy:null};` | fails open instead of asking Anthropic for a signed classification (needs an OAuth token otherwise) |
@@ -392,7 +392,7 @@ With the template, `inferenceModels` is unset and `modelDiscoveryEnabled: true`:
 ```bash
 cp gateway/keys.env.example gateway/keys.env     # gitignored; put the user's key here
 # edit gateway/keys.env -> MINIMAX_API_KEY=<the user's MiniMax key>
-node gateway/server.mjs                           # listens on 127.0.0.1:8080
+node gateway/server.mjs                           # listens on 127.0.0.1:27183
 ```
 
 - `gateway/keys.env` maps env names to secrets (`apiKeyEnv` in `providers.json`); real process env
@@ -434,11 +434,11 @@ node gateway/server.mjs                           # listens on 127.0.0.1:8080
 
 ```bash
 # routes
-curl -s http://127.0.0.1:8080/v1/models
+curl -s http://127.0.0.1:27183/v1/models
 # model ping — run once per route; expect HTTP 200 (real key required)
 for m in claude-sonnet-5 claude-opus-5 claude-haiku-4-5 claude-opus-4-8; do
   printf '%s -> ' "$m"
-  curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/v1/messages \
+  curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:27183/v1/messages \
     -H 'content-type: application/json' -H 'authorization: Bearer YOUR_LOCAL_GATEWAY_KEY' \
     -H 'anthropic-version: 2023-06-01' \
     -d "{\"model\":\"$m\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}"
@@ -492,7 +492,7 @@ curl -s -X POST http://127.0.0.1:8099/search -H 'content-type: application/json'
 
 ## 9. Dictation (local, on-device)
 
-`asr/dictation-server.cjs` serves `ws://127.0.0.1:18099/user/dictation/stream` (subprotocol
+`asr/dictation-server.cjs` serves `ws://127.0.0.1:27184/user/dictation/stream` (subprotocol
 `claude.dictation.v1`: linear16 16 kHz mono PCM in; `KeepAliveAck`, `TranscriptInterim`,
 `TranscriptText`, `TranscriptEndpoint`, `TranscriptStreamEnd`, `TranscriptError` out), spawning
 `asr/speech-helper` (`SFSpeechRecognizer`, `requiresOnDeviceRecognition = true`).
@@ -550,13 +550,13 @@ Build:
 
 Runtime:
 
-- [ ] `curl -s http://127.0.0.1:8080/v1/models` returns the 4 routes; `gateway/gateway.log` shows
-      `gateway (routes: …) listening on 127.0.0.1:8080`.
+- [ ] `curl -s http://127.0.0.1:27183/v1/models` returns the 4 routes; `gateway/gateway.log` shows
+      `gateway (routes: …) listening on 127.0.0.1:27183`.
 - [ ] **Model ping = 200** for all 4 route ids (§6); `gateway.log` shows `GEO-OK` and `UP 200`.
 - [ ] **Guard tests** pass (§7): Anthropic/telemetry 403, `example.com` 200, `guard.log` matches.
 - [ ] `./guard/run.sh` opens the Claude window with **no Anthropic login**; `build/m1.log` contains
       `[bootstrap] userData -> …`, `[bootstrap] managed plist = …/managed.plist`,
-      `[bootstrap] asr: local dictation server started at ws://127.0.0.1:18099/user/dictation/stream`,
+      `[bootstrap] asr: local dictation server started at ws://127.0.0.1:27184/user/dictation/stream`,
       `[bootstrap] requiring launcher...`.
 - [ ] **Picker = 4**: the model picker in a Code session lists the 4 entries from §4
       (MiniMax M4, MiniMax M3.1-Flash, MiniMax M3, DeepSeek-Flash-1214); the effort selector reaches

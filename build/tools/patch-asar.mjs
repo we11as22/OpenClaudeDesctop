@@ -26,7 +26,7 @@ const PATCHES = [
     id: 'csp-connect-src-asr',
     what: 'renderer CSP connect-src: allow the local dictation WebSocket ws://127.0.0.1:<port> (same function that builds the app CSP)',
     find: '}return(o.previewsFromMirror',
-    replaced: '}i.get("connect-src").add("ws://127.0.0.1:"+(process.env.CLAUDE_LOCAL_ASR_PORT||"18099"));return(o.previewsFromMirror',
+    replaced: '}i.get("connect-src").add("ws://127.0.0.1:"+(process.env.CLAUDE_LOCAL_ASR_PORT||"27184"));return(o.previewsFromMirror',
   },
   {
     file: 'main',

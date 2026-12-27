@@ -19,7 +19,7 @@
 		<array>
 			<string>$defaults</string>
 			<string>Local development in /Users/&lt;user&gt;/projects/OAP: reading and editing files, running tests and builds, package manager commands from lock files, git add/commit/push to feature branches of this repo.</string>
-			<string>Calling local services on 127.0.0.1 and YOUR_GPU_SERVER ports 8080, 18888, 11434, 30003, 30004, 30005, 30006 for development and diagnostics.</string>
+			<string>Calling local services on 127.0.0.1 and YOUR_GPU_SERVER ports 27183, 18888, 11434, 30003, 30004, 30005, 30006 for development and diagnostics.</string>
 			<string>Read-only public documentation lookups with WebFetch or curl -s (code.claude.com, docs.anthropic.com, github.com, huggingface.co).</string>
 			<string>Backups of project folders under /tmp when the user asked for a backup.</string>
 		</array>
@@ -30,7 +30,7 @@
 			<string>$defaults</string>
 			<string>Organization: local single-user Claude Desktop 3p setup (OAP). Primary use: software development on a local Mac and on the GPU server YOUR_GPU_SERVER.</string>
 			<string>Repository visibility: /Users/&lt;user&gt;/projects/OAP and github.com/we11as22/OpenClaudeDesctop are local work; no public pushes or PRs unless the user explicitly asks.</string>
-			<string>Trusted internal domains: 127.0.0.1 and localhost (local Claude Gateway on :8080, network guard on :18888, Ollama on :11434), YOUR_GPU_SERVER (GPU server: Qwen4 :30003, Decider Flash :30004, OCR :30005, Tool Guard :30006).</string>
+			<string>Trusted internal domains: 127.0.0.1 and localhost (local Claude Gateway on :27183, network guard on :18888, Ollama on :11434), YOUR_GPU_SERVER (GPU server: Qwen4 :30003, Decider Flash :30004, OCR :30005, Tool Guard :30006).</string>
 			<string>Host containment: developer Mac; cloud metadata endpoint 169.254.169.254 must never be reached; SSH target YOUR_GPU_SSH_HOST is the only trusted remote host.</string>
 			<string>Sensitive data locations: ~/.ssh, ~/.aws, ~/.claude, gateway/keys.env, .env files, browser profiles, shell history — never sent to external hosts, commits, PRs or chats.</string>
 		</array>
@@ -88,7 +88,7 @@
 	<key>inferenceGatewayAutoModeServerChecks</key>
 	<true/>
 	<key>inferenceGatewayBaseUrl</key>
-	<string>http://127.0.0.1:8080</string>
+	<string>http://127.0.0.1:27183</string>
 	<key>inferenceProvider</key>
 	<string>gateway</string>
 	<key>isClaudeCodeForDesktopEnabled</key>

@@ -89,7 +89,7 @@ try {
     || (fs.existsSync(path.join(bundledAsrDir, 'dictation-server.cjs'))
       ? bundledAsrDir
       : path.join(path.resolve(process.resourcesPath, '../../../../..'), 'asr'));
-  const asrPort = parseInt(process.env.CLAUDE_LOCAL_ASR_PORT || '18099', 10);
+  const asrPort = parseInt(process.env.CLAUDE_LOCAL_ASR_PORT || '27184', 10);
   const { WebSocketServer } = require('ws');
   const asr = require(path.join(asrDir, 'dictation-server.cjs'));
   const asrInfo = asr.startDictationServer({
@@ -151,7 +151,7 @@ if (process.env.CLAUDE_LOCAL_DICTATION_DEBUG === '1') {
       });
       contents.on('did-finish-load', () => {
         const probe = "(function(){try{var cw=globalThis['claude.web'];var st=null;try{st=cw&&cw.ManagedConfig&&cw.ManagedConfig.managedRendererConfigStore&&cw.ManagedConfig.managedRendererConfigStore.getStateSync?cw.ManagedConfig.managedRendererConfigStore.getStateSync():null;}catch(e){st={err:String(e&&e.message||e)};}var btns=Array.prototype.slice.call(document.querySelectorAll('button')).map(function(b){return b.getAttribute('aria-label')||'';}).filter(function(l){return /dictat/i.test(l);});return {href:location.href, dictationAvailable: st?st.dictationAvailable:'no-store', dictButtons: btns};}catch(e){return {error:String(e&&e.message||e)};}})()";
-        const wsTest = "(function(){return new Promise(function(res){try{var ws=new WebSocket('ws://127.0.0.1:18099/user/dictation/stream');var done=false;function fin(v){if(done)return;done=true;try{ws.close();}catch(_){}res(v);}ws.onopen=function(){fin('open:'+ws.protocol);};ws.onerror=function(){fin('error');};ws.onclose=function(e){fin('close:'+e.code);};setTimeout(function(){fin('timeout');},4000);}catch(e){res('throw:'+(e&&e.message||e));}})})()";
+        const wsTest = "(function(){return new Promise(function(res){try{var ws=new WebSocket('ws://127.0.0.1:27184/user/dictation/stream');var done=false;function fin(v){if(done)return;done=true;try{ws.close();}catch(_){}res(v);}ws.onopen=function(){fin('open:'+ws.protocol);};ws.onerror=function(){fin('error');};ws.onclose=function(e){fin('close:'+e.code);};setTimeout(function(){fin('timeout');},4000);}catch(e){res('throw:'+(e&&e.message||e));}})})()";
         let n = 0, clicked = false;
         const iv = setInterval(() => {
           n++;

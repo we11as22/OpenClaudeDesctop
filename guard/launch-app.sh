@@ -1,6 +1,6 @@
 #!/bin/bash
 # launch-app.sh — start the gateway + network guard (if needed), then open the built Claude.app
-# through LaunchServices (`open -n -a`) instead of exec'ing the binary directly.
+# through LaunchServices (`open -a`) instead of exec'ing the binary directly.
 #
 # Why: macOS TCC attributes Microphone / Speech Recognition / Screen Recording / Accessibility
 # prompts to the app bundle that LaunchServices launches (Claude.app), not to the terminal or
@@ -15,6 +15,8 @@ GUARD_DIR="$BASE/guard"
 GUARD_PORT="${GUARD_PORT:-18888}"
 GUARD_URL="http://127.0.0.1:${GUARD_PORT}"
 UD="${CLAUDE_LOCAL_USERDATA:-$BASE/build/ud-3p}"
+GW_PORT="${GATEWAY_PORT:-27183}"
+ASR_PORT="${CLAUDE_LOCAL_ASR_PORT:-27184}"
 NODE="${NODE:-$(command -v node || echo /opt/homebrew/bin/node)}"
 
 if [ ! -x "$BASE/build/app/Claude.app/Contents/MacOS/Claude" ]; then
@@ -22,11 +24,11 @@ if [ ! -x "$BASE/build/app/Claude.app/Contents/MacOS/Claude" ]; then
   exit 1
 fi
 
-if ! /usr/sbin/lsof -nP -iTCP:8080 -sTCP:LISTEN >/dev/null 2>&1; then
+if ! /usr/sbin/lsof -nP -iTCP:$GW_PORT -sTCP:LISTEN >/dev/null 2>&1; then
   if [ -f "$BASE/gateway/server.mjs" ]; then
-    ( cd "$BASE/gateway" && nohup "$NODE" server.mjs >>"$BASE/gateway/gateway.out" 2>&1 </dev/null & echo $! > "$BASE/gateway/gateway.pid" )
+    ( cd "$BASE/gateway" && PORT="$GW_PORT" nohup "$NODE" server.mjs >>"$BASE/gateway/gateway.out" 2>&1 </dev/null & echo $! > "$BASE/gateway/gateway.pid" )
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-      /usr/sbin/lsof -nP -iTCP:8080 -sTCP:LISTEN >/dev/null 2>&1 && break
+      /usr/sbin/lsof -nP -iTCP:$GW_PORT -sTCP:LISTEN >/dev/null 2>&1 && break
       sleep 0.3
     done
   fi
@@ -59,9 +61,16 @@ fi
 
 mkdir -p "$BASE/build" "$UD" 2>/dev/null
 
-exec /usr/bin/open -n -a "$BASE/build/app/Claude.app" \
+# Single instance: if the real Claude.app is already running, activate it instead of opening another copy.
+if pgrep -f "$BASE/build/app/Claude.app/Contents/MacOS/Claude" >/dev/null 2>&1; then
+  /usr/bin/open -a "$BASE/build/app/Claude.app"
+  exit 0
+fi
+
+exec /usr/bin/open -a "$BASE/build/app/Claude.app" \
   --env "CLAUDE_LOCAL_USERDATA=$UD" \
   --env "CLAUDE_LOCAL_MODEL_CONTEXT_MAP=$CTXMAP" \
+  --env "CLAUDE_LOCAL_ASR_PORT=$ASR_PORT" \
   --env "PATH=$PATH" \
   --env "HTTP_PROXY=$GUARD_URL" --env "HTTPS_PROXY=$GUARD_URL" --env "ALL_PROXY=$GUARD_URL" \
   --env "http_proxy=$GUARD_URL" --env "https_proxy=$GUARD_URL" --env "all_proxy=$GUARD_URL" \

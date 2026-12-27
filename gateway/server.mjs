@@ -91,7 +91,7 @@ if (PUBLIC_DNS_HOSTS.size) {
 }
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT || 8080);
+const PORT = Number(process.env.PORT || 27183);
 const LOG = process.env.GATEWAY_LOG || path.join(DIR, 'gateway.log');
 const KEYS_FILE = process.env.KEYS_FILE || path.join(DIR, 'keys.env');
 const CONFIG_FILE = process.env.PROVIDERS_FILE || path.join(DIR, 'providers.json');
