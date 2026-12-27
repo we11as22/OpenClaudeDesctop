@@ -452,6 +452,7 @@ tail -20 gateway/gateway.log     # REQ … ROUTE … GEO-OK … UP 200 … DONE 
 - Login: `node gateway/openai-plan-auth.mjs login` (dynamic `client_id=dynamic_agent_client`, `agent_name_hint=OpenClaudeDesctop`, stable `ext_agent_host_id`, PKCE, ID-token JWKS validation). Tokens: `gateway/openai-plan-auth.json` (0600, gitignored). Commands: `status` (offline), `models` (one user-invoked `/v1/models` call), `logout` (revokes refresh token).
 - No background OpenAI traffic: refresh happens only inside a user-triggered `/v1/messages` request when the access token expired; `/v1/models` in the gateway is served locally from `providers.json`.
 - Geo guard: same `blockedCountries` as Grok; `geo.cacheTtlSec: 0` (fresh region check every request, fail-closed). The auth CLI also checks the region before opening the browser and before every OpenAI/auth request.
+- Every OpenAI/auth/refresh/discovery/JWKS/models/logout request uses `guardedOpenAIFetch` (HTTPS-only, host allowlist, redirects refused, fresh fail-closed region check immediately before the call, no cache). OpenAI/ChatGPT-pointed providers get default `blockedCountries` automatically in `normalizeConfig`; judge requests are region-checked too.
 - Request translation: Anthropic `/v1/messages` -> `POST /v1/responses` with `store:false`, `stream:true`, `instructions` for system, `additional_tools` input item for Claude tools, function_call/function_call_output round-trip (call_id == tool_use id), reasoning summary -> thinking deltas, safeguards handled like other providers.
 
 ## 7. Network guard
