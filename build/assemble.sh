@@ -73,8 +73,13 @@ if [ -d "$B/preseed" ]; then rm -rf "$RES/preseed"; cp -R "$B/preseed" "$RES/pre
 # smol-bin.arm64.img (31 MB) is required by the macOS Cowork VM: the swift addon attaches it as a
 # read-only virtio-blk device and guest coworkd exits 1 if it can't mount it -> "guest_ready"
 # never completes (VM connection timeout after 60s). Not in sources/ snapshot; take from official app.
-SMOL_SRC="${SMOL_SRC:-/Applications/Claude.app/Contents/Resources/smol-bin.arm64.img}"
+SMOL_SRC="${SMOL_SRC:-$P/sources/dmg/smol-bin.arm64.img}"
+if [ ! -f "$SMOL_SRC" ]; then SMOL_SRC="/Applications/Claude.app/Contents/Resources/smol-bin.arm64.img"; fi
 if [ -f "$SMOL_SRC" ]; then cp -p "$SMOL_SRC" "$RES/smol-bin.arm64.img"; else echo "assemble: WARNING smol-bin.arm64.img not found at $SMOL_SRC (Cowork VM will time out)" >&2; fi
+# original Claude icon assets (from the DMG) instead of stock Electron icons
+for f in electron.icns Assets.car TrayIconTemplate.png TrayIconTemplate@2x.png TrayIconTemplate@3x.png; do
+  [ -f "$P/sources/dmg/$f" ] && cp -p "$P/sources/dmg/$f" "$RES/$f"
+done
 mkdir -p "$APP/Contents/Helpers"
 cp -R "$P/sources/dmg/Helpers/." "$APP/Contents/Helpers/"
 ls "$RES" | head -20

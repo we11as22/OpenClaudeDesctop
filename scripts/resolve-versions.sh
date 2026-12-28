@@ -10,7 +10,8 @@ pick() { /usr/libexec/PlistBuddy -c "Print :$1" "$2" 2>/dev/null || true; }
 APP_VERSION="${APP_VERSION:-}"
 if [ -z "$APP_VERSION" ] && [ -f "$DMG/Info.plist" ]; then APP_VERSION="$(pick CFBundleShortVersionString "$DMG/Info.plist")"; fi
 ELECTRON_VERSION="${ELECTRON_VERSION:-}"
-EL_PLIST="$DMG/Electron Framework.framework/Versions/A/Resources/Info.plist"
+EL_PLIST="$DMG/ElectronFramework-Info.plist"
+[ -f "$EL_PLIST" ] || EL_PLIST="$DMG/Electron Framework.framework/Versions/A/Resources/Info.plist"
 if [ -z "$ELECTRON_VERSION" ] && [ -f "$EL_PLIST" ]; then
   ELECTRON_VERSION="$(pick CFBundleVersion "$EL_PLIST")"
   [ -n "$ELECTRON_VERSION" ] || ELECTRON_VERSION="$(pick CFBundleShortVersionString "$EL_PLIST")"

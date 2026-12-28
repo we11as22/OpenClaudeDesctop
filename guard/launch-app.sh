@@ -7,14 +7,14 @@
 # helper process that spawned it. Direct exec (guard/run.sh) is fine for logs, but the app launched
 # that way inherits the caller's TCC responsibility and the dictation helper can be denied.
 #
-# Usage: ./guard/launch-app.sh   (or wrap it in a small .app; see README §4)
+# Usage: ./guard/launch-app.sh   (or wrap it in a small .app; see README section 8)
 set -u
 BASE="${CLAUDE_LOCAL_BASE:-$(cd "$(dirname "$0")/.." && pwd)}"
 export PATH="${CLAUDE_LOCAL_PATH:-/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 GUARD_DIR="$BASE/guard"
 GUARD_PORT="${GUARD_PORT:-18888}"
 GUARD_URL="http://127.0.0.1:${GUARD_PORT}"
-UD="${CLAUDE_LOCAL_USERDATA:-$BASE/build/ud-3p}"
+UD="${CLAUDE_LOCAL_USERDATA:-$HOME/Library/Application Support/ClaudeLocal-3p}"
 GW_PORT="${GATEWAY_PORT:-27183}"
 ASR_PORT="${CLAUDE_LOCAL_ASR_PORT:-27184}"
 NODE="${NODE:-$(command -v node || echo /opt/homebrew/bin/node)}"
