@@ -43,6 +43,8 @@ print('Info.plist ok; keys:', [k for k in ('CFBundleExecutable','CFBundleIdentif
 e=plistlib.load(open(base+'/sources/dmg/entitlements/Claude.entitlements.plist','rb'))
 for k in ['com.apple.application-identifier','com.apple.developer.team-identifier','com.apple.developer.associated-domains','keychain-access-groups']:
     e.pop(k, None)
+# rebuilt Electron Framework is ad-hoc signed: without this entitlement dyld refuses to load it
+e['com.apple.security.cs.disable-library-validation']=True
 plistlib.dump(e, open(base+'/build/entitlements.plist','wb'))
 print('entitlements:', sorted(e.keys()))
 EOF
@@ -53,7 +55,8 @@ cp -R "$B/app.asar.unpacked" "$RES/app.asar.unpacked"
 # node-pty's spawn-helper must stay executable and ad-hoc signed (asar extraction/copy can drop +x)
 chmod +x "$RES/app.asar.unpacked/node_modules/node-pty/build/Release/spawn-helper"
 codesign --force --sign - "$RES/app.asar.unpacked/node_modules/node-pty/build/Release/spawn-helper" 2>&1 | tail -2
-cp "$P/sources/dmg/ion-dist.asar.orig" "$RES/ion-dist.asar"
+# ion-dist: prefer the patched archive (patch-ion-dist.mjs) when built, else the original from the DMG
+if [ -f "$B/ion-dist.asar" ]; then cp "$B/ion-dist.asar" "$RES/ion-dist.asar"; else cp "$P/sources/dmg/ion-dist.asar.orig" "$RES/ion-dist.asar"; fi
 # managed 3p config: prefer the locally rendered build/config/managed.local.plist (scripts/apply-config.sh)
 MP="$B/config/managed.local.plist"; [ -f "$MP" ] || MP="$B/config/managed.plist"
 cp "$MP" "$RES/managed.plist"
@@ -65,6 +68,8 @@ if [ -d "$P/asr" ]; then
   if [ -x "$P/asr/speech-helper" ]; then cp -p "$P/asr/speech-helper" "$RES/asr/"; else echo "assemble: WARNING asr/speech-helper not built (see README: Local dictation)" >&2; fi
   if [ -d "$P/asr/SpeechHelper.app" ]; then cp -R "$P/asr/SpeechHelper.app" "$RES/asr/"; else echo "assemble: WARNING asr/SpeechHelper.app not built (dictation unavailable)" >&2; fi
 fi
+# preseeded Claude Code CLI (linux-arm64.zst) for the Cowork VM, if present
+if [ -d "$B/preseed" ]; then rm -rf "$RES/preseed"; cp -R "$B/preseed" "$RES/preseed"; fi
 # smol-bin.arm64.img (31 MB) is required by the macOS Cowork VM: the swift addon attaches it as a
 # read-only virtio-blk device and guest coworkd exits 1 if it can't mount it -> "guest_ready"
 # never completes (VM connection timeout after 60s). Not in sources/ snapshot; take from official app.

@@ -30,6 +30,7 @@ build/config/*
 build/tools/*
 !build/tools/pack.mjs
 !build/tools/patch-asar.mjs
+!build/tools/patch-ion-dist.mjs
 !build/tools/package.json
 !build/tools/package-lock.json
 build/asar-src/*

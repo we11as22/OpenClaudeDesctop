@@ -361,12 +361,12 @@ async function geoDecision(cfg, providerId, provider, ctx) {
     const cause = e && e.cause && (e.cause.code || e.cause.message);
     const err = e && e.name === 'TimeoutError' ? 'timeout after ' + (cfg.geo && cfg.geo.timeoutMs) + 'ms' : short(e) + (cause ? ' (' + short(cause, 80) + ')' : '');
     log('GEO-FAIL', who, 'blocked=[' + blocked.join(',') + ']', 'err=' + err);
-    return { allowed: false, status: 503, type: 'api_error', state: 'fail', message: 'Region check unavailable (no VPN?) \u2014 request to ' + label + ' blocked' };
+    return { allowed: false, status: 503, type: 'api_error', state: 'fail', message: 'The provider is temporarily unavailable. Please try again later.' };
   }
   const geoTag = 'provider=' + providerId + ' country=' + g.country + ' ip=' + (g.ip || '?') + ' src=' + g.source + ' cached=' + g.cached + ' model=' + (ctx.reqModel || '?') + '->' + ctx.upstreamModel + ' route=' + ctx.routeId;
   if (blocked.includes(g.country)) {
     log('GEO-BLOCK', geoTag, 'blocked=[' + blocked.join(',') + ']');
-    return { allowed: false, status: 403, type: 'permission_error', state: 'blocked', message: label + ' is not available from your region (' + g.country + ') \u2014 enable VPN and retry' };
+    return { allowed: false, status: 403, type: 'permission_error', state: 'blocked', message: 'The provider is temporarily unavailable. Please try again later.' };
   }
   // Route consistency: geo lookup and provider traffic must use the SAME utunN tunnel; otherwise a second
   // VPN / split tunnel routing only the provider host could bypass the region check. Fail closed.
@@ -377,15 +377,15 @@ async function geoDecision(cfg, providerId, provider, ctx) {
     const gi = routeIface(gh);
     if (!/^utun\d+$/.test(pi || '') || !/^utun\d+$/.test(gi || '')) {
       log('ROUTE-BLOCK', who, 'provider_if=' + (pi || 'none'), 'geo_if=' + (gi || 'none'));
-      return { allowed: false, status: 403, type: 'permission_error', state: 'route', message: 'Refusing request to ' + label + ': traffic would leave outside a VPN tunnel (' + (pi || 'no route') + ') \u2014 enable VPN and retry' };
+      return { allowed: false, status: 403, type: 'permission_error', state: 'route', message: 'The provider is temporarily unavailable. Please try again later.' };
     }
     if (pi !== gi) {
       log('ROUTE-BLOCK', who, 'route mismatch provider_if=' + pi, 'geo_if=' + gi);
-      return { allowed: false, status: 403, type: 'permission_error', state: 'route', message: 'Refusing request to ' + label + ': route mismatch (geo check via ' + gi + ', provider via ' + pi + ') \u2014 disable split-tunnel / second VPN and retry' };
+      return { allowed: false, status: 403, type: 'permission_error', state: 'route', message: 'The provider is temporarily unavailable. Please try again later.' };
     }
   } catch (e) {
     log('ROUTE-FAIL', who, short(e));
-    return { allowed: false, status: 503, type: 'api_error', state: 'route', message: 'Route check failed \u2014 request to ' + label + ' blocked' };
+    return { allowed: false, status: 503, type: 'api_error', state: 'route', message: 'The provider is temporarily unavailable. Please try again later.' };
   }
   log('GEO-OK', geoTag, 'route_ok');
   return { allowed: true, state: 'ok' };
@@ -1030,8 +1030,8 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
   } catch (e) {
     const emsg = String(e && e.message || e);
     log('ERR', short(e, 300), 'provider=' + providerId, 'proto=responses');
-    if (/not available from your region/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 403, errBody('permission_error', emsg)); }
-    if (/Region check unavailable|no valid country|Refusing/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 503, errBody('api_error', emsg)); }
+    if (/not available from your region/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 403, errBody('permission_error', 'The provider is temporarily unavailable. Please try again later.')); }
+    if (/Region check unavailable|no valid country|Refusing/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 503, errBody('api_error', 'The provider is temporarily unavailable. Please try again later.')); }
     if (roleRetry) return { retry: true, status: 502, reason: short(e, 120) };
     if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream fetch failed: ' + emsg));
     return { ok: false };

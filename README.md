@@ -63,7 +63,7 @@ This repository contains **only our own glue code, configuration templates and i
 | `asr/` | `speech-helper.swift`, `dictation-server.cjs`, `helper-Info.plist`, `disclaim-spawn.c`, `mock-helper.cjs`, `test-client.cjs` |
 | `build/assemble.sh` | Builds `build/app/Claude.app` from Electron + `app.asar` + DMG parts |
 | `build/entitlements.plist` | Entitlements used for ad-hoc signing (Team-ID keys removed) |
-| `build/tools/` | `pack.mjs` (`@electron/asar` plug for `bootstrap.js`), `patch-asar.mjs` (10 idempotent bundle patches), `package.json`, lockfile |
+| `build/tools/` | `pack.mjs` (`@electron/asar` plug for `bootstrap.js`), `patch-asar.mjs` (48 idempotent bundle patches; see AGENTS.md §5) + `patch-ion-dist.mjs` (Artifacts empty state), `package.json`, lockfile |
 | `build/asar-src/` | Our overlay for the extracted app: `bootstrap.js`, `package.json` (`main: bootstrap.js`) |
 | `build/config/` | Managed 3p config templates: `managed.json`, `managed.plist` (placeholders only) |
 
@@ -153,7 +153,7 @@ build/tools/node_modules/.bin/asar extract sources/dmg/app.asar.orig build/asar-
 cp build/asar-src/bootstrap.js build/asar-src/package.json build/asar-src-app/
 # the 9 native binaries live outside app.asar in the original — copy them in (same relative paths)
 cp -R sources/dmg/app.asar.unpacked/. build/asar-src-app/
-# apply the 10 anchored bundle patches (dictation CSP/gate, site-check fail-open, gateway model names, per-model context/effort)
+# apply the anchored bundle patches (dictation CSP/gate, site-check fail-open, gateway model names, per-model context/effort, local /libs + Imagine fonts/vendor libs, cowork/flags)
 node build/tools/patch-asar.mjs
 ```
 
@@ -164,7 +164,7 @@ The tracked `build/asar-src/` holds **only** the overlay (`bootstrap.js`, `packa
 - starts the local dictation WebSocket server (`asr/` from `Resources/asr`, override `CLAUDE_LOCAL_ASR_DIR`) and redirects the dictation credential IPC to it;
 - finally `require('./.vite/build/launcher.js')` — the original entry point.
 
-`build/tools/patch-asar.mjs` then applies 10 idempotent string patches to `build/asar-src-app/.vite/build/index.chunk-hq0lnea9.js` and `build/asar-src-app/.vite/build/managedConfigSchemas.js` (anchored to 19.56994.1; the script exits 1 if a snippet is missing and is a no-op on re-runs):
+`build/tools/patch-asar.mjs` then applies 48 idempotent patches to `index.chunk-hq0lnea9.js`, `managedConfigSchemas.js`, `frame-local-worker/frameLocalWorker.js` and the renderer chunk `index.chunk-gdmpmvw5.js` (anchored to 19.56994.1; the script exits 1 if a snippet is missing and is a no-op on re-runs):
 
 - `csp-connect-src-asr` — adds `ws://127.0.0.1:<CLAUDE_LOCAL_ASR_PORT or 27184>` to the renderer CSP `connect-src`;
 - `dictation-available-3p` — `dictationAvailable` is true when the managed config sets `dictationEnabled: true` (stock checks for an Anthropic stream credential);
@@ -544,7 +544,7 @@ Manual checks after building:
 - [ ] `git status --short` shows no untracked artifacts; `git ls-files` lists only our scripts/config/docs.
 - [ ] `ls build/app/Claude.app/Contents/Resources` shows `app.asar`, `app.asar.unpacked/`, `ion-dist.asar`, `managed.plist`, `asr/`, `smol-bin.arm64.img`.
 - [ ] `codesign --verify --deep --strict build/app/Claude.app` succeeds; `plutil -lint build/app/Claude.app/Contents/Resources/managed.plist` is OK.
-- [ ] `node build/tools/patch-asar.mjs` reports all 11 patches `already applied` on the built tree.
+- [ ] `node build/tools/patch-asar.mjs` reports all 48 patches `already applied` on the built tree.
 - [ ] `curl -s http://127.0.0.1:27183/v1/models` returns the routes in `gateway/providers.json`; `gateway/gateway.log` shows `gateway (routes: …) listening on 127.0.0.1:27183`.
 - [ ] Model ping returns HTTP 200 for each route id whose provider has a key (`POST /v1/messages` with `max_tokens: 1`; see `AGENTS.md` §6; skip unkeyed examples such as `grok-4.7`).
 - [ ] Guard tests (§4 / `AGENTS.md` §7): `claude.ai`, `api.anthropic.com`, `sentry.io` via the proxy → 403; `example.com` → 200.

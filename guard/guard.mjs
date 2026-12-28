@@ -38,6 +38,8 @@ const DEFAULT_DENY = [
   'featuregates.org', '*.featuregates.org', 'featureassets.org', '*.featureassets.org',
   'growthbook.io', '*.growthbook.io',
   'storage.googleapis.com',
+  'claudeusercontent.com', '*.claudeusercontent.com',
+  'claudemcpcontent.com', '*.claudemcpcontent.com',
 ].join(',');
 const DENY_SPEC = (process.env.GUARD_DENY ?? '').trim() || DEFAULT_DENY;
 

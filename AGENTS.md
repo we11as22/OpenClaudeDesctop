@@ -193,10 +193,10 @@ The CLI checksums must match the files downloaded in Step 3.
 **Apply the bundle patches** (idempotent; required for the Dictate button and the built-in browser/preview):
 
 ```bash
-node build/tools/patch-asar.mjs            # patches .../index.chunk-hq0lnea9.js and .../managedConfigSchemas.js
+node build/tools/patch-asar.mjs            # patches main, schemas, frame-local worker and renderer chunks
 ```
 
-`patch-asar.mjs` applies 10 anchored string patches (listed in §5). It prints `applied` /
+`patch-asar.mjs` applies 48 anchored/idempotent patches (listed in §5). It prints `applied` /
 `already applied` per patch, or exits 1 if a chunk does not match (wrong app version — do not
 skip silently: without them Dictate is hidden, preview site checks fail closed, and non-Anthropic
 gateway model ids such as `grok-4.7` are dropped from `inferenceModels`). After patching, delete
@@ -340,8 +340,10 @@ python3 -c "import json,plistlib; plistlib.dump(json.load(open('build/config/man
 
 ## 5. Code patches summary
 
-Only two things differ from the original app: our own entry script and 10 anchored string patches
-in two minified chunks (`index.chunk-hq0lnea9.js`, `managedConfigSchemas.js`). Everything else is stock 19.56994.1.
+Only two things differ from the original app: our own entry script and 48 anchored/idempotent patches
+across `index.chunk-hq0lnea9.js`, `managedConfigSchemas.js`, `frame-local-worker/frameLocalWorker.js` and the
+renderer chunk `index.chunk-gdmpmvw5.js`, plus local resources under `resources/frame/libs` and
+`resources/frame/runtime/_runtime`. Everything else is stock 19.56994.1.
 
 ### `build/asar-src/bootstrap.js` (tracked overlay; `package.json` sets `"main": "bootstrap.js"`)
 
@@ -382,6 +384,23 @@ The script is idempotent (re-runs are no-ops), fails loudly if a snippet is miss
 the reference working bundle byte-for-byte from the stock chunk. After patching, delete
 `build/asar-src-app/compile-cache/managedConfigSchemas.js.arm64.jsc` (or the whole
 `compile-cache/` folder) before packing — the V8 bytecode cache can otherwise shadow the patched JS.
+
+### ion-dist patch — `build/tools/patch-ion-dist.mjs`
+
+Claude's web UI ships inside `sources/dmg/ion-dist.asar.orig`. Extract it to `build/ion-dist-src`, run
+`node build/tools/patch-ion-dist.mjs build/ion-dist-src`, repack to `build/ion-dist.asar`; `assemble.sh`
+now copies `build/ion-dist.asar` when present (else the original). One idempotent patch
+(`ca43b56d0-9JThu5wU.js`): the Artifacts gallery's `padShortGrid` only draws the dim placeholder tiles
+when at least one artifact is listed — with zero (local typed) artifacts the page now shows its normal
+visible empty state instead of six blank tiles that looked like a stuck loading skeleton.
+
+### Offline / local additions in the current repack
+
+- **Local /libs for MCP-app widgets (Imagine):** `local-libs-route` serves `/libs/*` on the `claude-mcp-app:` scheme from `app.asar/resources/frame/libs` (override `CLAUDE_LOCAL_LIBS_DIR`), with traversal protection, MIME map, `HEAD`, `nosniff` (`local-libs-head`, `local-libs-nosniff`). `mcp-app-libs-csp` adds `claude-mcp-app:` to the sandbox CSP (`script/style/img/font/media/connect/worker-src`); `mcp-app-scheme-fetch` adds `supportFetchAPI`, `corsEnabled`, `stream` privileges to the scheme. Without both, the widget cannot load any local library.
+- **Imagine fonts:** 8 `imagine-font-*` patches replace the stock `https://assets.claude.ai/Fonts/AnthropicSerif-Text-*-Static.otf` @font-face rules with local `/libs/fonts/AnthropicSerif-Roman-Web.woff2` / `AnthropicSerif-Roman-Variable.woff2` (copied from `resources/frame/runtime/_runtime`).
+- **Extra Imagine libraries:** `imagine-extra-libs` appends 27 entries to the widget's `u1` CDN→local table; files live in `resources/frame/libs/vendor/` (jquery 3.7.1, lodash 4.17.21, dayjs 1.11.13, marked 12.0.2, animejs 3.2.1, gsap 3.12.5, echarts 5.5.1, apexcharts 3.54.1, html2canvas 1.4.1, jspdf 2.5.2, cytoscape 3.30.2, matter-js 0.20.0, p5 1.11.3, vis-network 9.1.9, highlight.js 11.9.0, mathjs 12.4.0, luxon 3.4.4, moment 2.30.1, xlsx 0.18.5, react/react-dom 18.3.1 UMD, canvas-confetti 1.9.3, mammoth 1.8.0, lucide 0.460.0, pixi.js 7.4.2, tone 14.7.77, qrcodejs 1.0.0). KaTeX 0.16.9 (`katex.min.js`, `contrib/auto-render.min.js`, `katex.min.css`, woff2 fonts) and Leaflet 1.9.4 (`leaflet.js`, `leaflet.css`, marker images) live in `resources/frame/libs/vendor/{katex,leaflet}`; `imagine-extra-libs-katex-leaflet` maps their scripts and `imagine-css-rewrite` rewrites their external `<link rel=stylesheet>` CDN URLs to the local CSS before scripts run. pdf.js 3.11.174 (`pdf.min.js` + `pdf.worker.min.js`), Recharts 2.12.7, Tailwind Play script, TensorFlow.js 4.22.0 and 9 highlight.js CSS themes (`resources/frame/libs/vendor/`), plus pdf.js/Recharts/Tailwind/tfjs mappings (`imagine-extra-libs-more`) and highlight/Tailwind rewrites in `A1` (`imagine-css-rewrite-extra`, `imagine-tailwind-rewrite`). MathJax 3.2.2 (`es5/tex-mml-chtml.js` + `output/chtml/fonts/woff-v2`), Pyodide 314.0.8 (`pyodide.js/.mjs`, `pyodide.asm.mjs/wasm`, `python_stdlib.zip`, `pyodide-lock.json`; `loadPyodide` ignores http(s) indexURL and uses the local dir) and Tailwind v4 browser (`@tailwindcss/browser@4.3.5`) live under `resources/frame/libs/vendor/`; `imagine-extra-libs-mathjax`, `imagine-pyodide-rewrite`, `imagine-pyodide-script-rewrite` map CDN URLs there, `imagine-pyodide-script-rewrite` rewrites Pyodide `<script src>`, `local-libs-mime-more` adds `.wasm/.zip/.whl` MIME to `/libs`, and `pdf.min.js` is patched so `GlobalWorkerOptions.workerSrc` always resolves to the local `pdf.worker.min.js`. Design's font picker (`T8`) now has local woff2 files in `_runtime` for all 16 families (8 added via `design-local-font-*`: Lato, Montserrat, Poppins, Raleway, Nunito, Playfair Display, Merriweather, Lora), so the frame (`frame-font-hosts;desc=""`) never needs Google Fonts. Stock local mappings (d3, Chart.js 4.3.3, plotly, papaparse, topojson, three r128, OrbitControls, tabler-icons, us/world-atlas, ui-cards, mermaid) stay as they are; `resources/frame/types/{design,slides}` use `/_runtime/` (React/ReactDOM/Babel and UI fonts copied into `resources/frame/runtime/_runtime`).
+- **Feature flags / gates:** `cowork-browser-supported` makes `Tpo()` report supported; `growthbook-local-flags` force-enables `2701212339` (Artifact Apps), `1403324732` (Android Emulator), `513457005` (Custom Shortcuts) in the local `Xus` table; `appifact-draw-flags` (worker) enables all declared Design/Slides appifact flags except `google|slides_phone`. Managed config adds `iosSimulatorEnabled`, `artifactsDashboardEnabled`, `artifactsWhiteboardEnabled`, `artifactsMotionEnabled`, `disableLocalConfigCache` (plus the earlier artifacts/mcp/projects/extension/upload/skill/dev keys) and keeps `disableNonessentialServices: false`; the guard denies `claudeusercontent.com`, `claudemcpcontent.com` (incl. subdomains).
+- **Keychain note:** after every re-sign (new ad-hoc cdhash) macOS may show a "Claude wants to use keychain item Claude Safe Storage" prompt, blocking main-window creation (`sample <pid>` shows `SecItemCopyMatching`). Click Allow/Always Allow, or delete the stale item (`security delete-generic-password -s "Claude Safe Storage"`) and relaunch — the app creates a fresh item silently (local safeStorage data resets). `--use-mock-keychain` does not avoid this prompt.
 
 ### Model discovery, roles and per-model limits
 
@@ -557,7 +576,7 @@ Build:
       `ion-dist.asar`, `managed.plist`, `asr/`, `smol-bin.arm64.img`.
 - [ ] `codesign --verify --deep --strict build/app/Claude.app` succeeds;
       `plutil -lint build/app/Claude.app/Contents/Resources/managed.plist` is OK.
-- [ ] `node build/tools/patch-asar.mjs` reports all 11 patches `already applied` on the built tree.
+- [ ] `node build/tools/patch-asar.mjs` reports all 48 patches `already applied` on the built tree.
 
 Runtime:
 

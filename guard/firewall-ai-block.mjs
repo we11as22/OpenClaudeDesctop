@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const HOSTS = ['api.openai.com', 'auth.openai.com', 'api.grok.com', 'api.x.ai'];
+const HOSTS = ['api.openai.com', 'auth.openai.com', 'openai.com', 'www.openai.com', 'chatgpt.com', 'www.chatgpt.com', 'platform.openai.com', 'help.openai.com', 'sora.com', 'cdn.oaistatic.com', 'oaistatic.com', 'oaiusercontent.com', 'files.oaiusercontent.com', 'api.grok.com', 'api.x.ai', 'x.ai', 'www.x.ai', 'grok.com', 'www.grok.com', 'console.x.ai', 'accounts.x.ai', 'assets.grok.com', 'grok.x.ai', 'status.x.ai', 'docs.x.ai'];
 const ANCHOR = '/etc/pf.anchors/oap-ai-block';
 const LOG = '/var/log/oap-ai-firewall.log';
 const T_ANCHOR = 'oap/ai-block';

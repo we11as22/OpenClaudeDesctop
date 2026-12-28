@@ -11,6 +11,24 @@
 			<string>github</string>
 		</dict>
 	</array>
+	<key>artifactsClaudeEnabled</key>
+	<true/>
+	<key>artifactsConnectorsEnabled</key>
+	<true/>
+	<key>artifactsDashboardEnabled</key>
+	<true/>
+	<key>artifactsDesignEnabled</key>
+	<true/>
+	<key>artifactsDesignSystemsEnabled</key>
+	<true/>
+	<key>artifactsEnabled</key>
+	<true/>
+	<key>artifactsMotionEnabled</key>
+	<true/>
+	<key>artifactsSlidesEnabled</key>
+	<true/>
+	<key>artifactsWhiteboardEnabled</key>
+	<true/>
 	<key>autoModeEnabled</key>
 	<true/>
 	<key>autoModeRules</key>
@@ -67,14 +85,20 @@
 	<string>3p</string>
 	<key>desktopHome</key>
 	<string>standard</string>
+	<key>developerModeEnabled</key>
+	<true/>
 	<key>dictationEnabled</key>
 	<true/>
 	<key>disableAutoUpdates</key>
 	<true/>
 	<key>disableEssentialTelemetry</key>
 	<true/>
-	<key>disableNonessentialServices</key>
+	<key>disableFeatureDiscovery</key>
 	<true/>
+	<key>disableLocalConfigCache</key>
+	<true/>
+	<key>disableNonessentialServices</key>
+	<false/>
 	<key>disableNonessentialTelemetry</key>
 	<true/>
 	<key>inferenceCredentialHelperSilentRefreshEnabled</key>
@@ -91,7 +115,17 @@
 	<string>http://127.0.0.1:27183</string>
 	<key>inferenceProvider</key>
 	<string>gateway</string>
+	<key>iosSimulatorEnabled</key>
+	<true/>
 	<key>isClaudeCodeForDesktopEnabled</key>
+	<true/>
+	<key>isDesktopExtensionEnabled</key>
+	<true/>
+	<key>isLocalDevMcpEnabled</key>
+	<true/>
+	<key>keepAwakeEnabled</key>
+	<true/>
+	<key>liveArtifactsEnabled</key>
 	<true/>
 	<key>managedMcpServers</key>
 	<array>
@@ -108,15 +142,35 @@
 			<string>stdio</string>
 		</dict>
 	</array>
+	<key>mcpAppLocalFrameEnabled</key>
+	<true/>
+	<key>mcpAppWidgetsEnabled</key>
+	<true/>
+	<key>mcpFileDownloadsEnabled</key>
+	<true/>
+	<key>mcpFileUploadsEnabled</key>
+	<true/>
 	<key>modelCatalogEnabled</key>
 	<false/>
 	<key>modelDiscoveryEnabled</key>
 	<true/>
+	<key>projectCoordinatorEnabled</key>
+	<true/>
+	<key>projectsEnabled</key>
+	<true/>
 	<key>promptSuggestionEnabled</key>
 	<false/>
+	<key>scheduledTasksEnabled</key>
+	<true/>
+	<key>skillCreationEnabled</key>
+	<true/>
 	<key>skipWebFetchPreflight</key>
 	<true/>
+	<key>userFileUploadsEnabled</key>
+	<true/>
 	<key>userPluginMarketplacesEnabled</key>
+	<true/>
+	<key>userPluginUploadsEnabled</key>
 	<true/>
 </dict>
 </plist>
