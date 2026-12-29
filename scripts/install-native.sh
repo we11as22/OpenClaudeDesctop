@@ -63,7 +63,7 @@ for rid,r in (prov.get('routes') or {}).items():
     cs=[x for x in cs if x>0]
     if cs: ctx[rid]=max(cs)
 ctx_json=json.dumps(ctx, separators=(',',':'))
-env_cmd="launchctl setenv CLAUDE_LOCAL_MODEL_CONTEXT_MAP '" + ctx_json + "'"
+env_cmd="launchctl setenv CLAUDE_LOCAL_MODEL_CONTEXT_MAP '" + ctx_json + "'; launchctl setenv CLAUDE_LOCAL_ASR_DIR '" + os.path.join(base, 'asr') + "'; launchctl setenv CLAUDE_LOCAL_ASR_LOG_FILE '/tmp/claude-asr.log'"
 ca=os.path.expanduser('~/st-ca-root.pem')
 log_dir=(os.environ.get('OAP_LOG_DIR') or '').strip()
 log_off=(os.environ.get('OAP_LOG_DISABLED') or '').strip().lower() in ('1','true','yes','on')

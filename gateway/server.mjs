@@ -3,13 +3,64 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import dns from 'node:dns';
 import net from 'node:net';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
-import { getAccessToken as getOpenAIPlanAccessToken, guardedOpenAIFetch } from './openai-plan-auth.mjs';
+import { execFile, execFileSync } from 'node:child_process';
+const execFileAsync = promisify(execFile);
+import { getAccessToken as getOpenAIPlanAccessToken, guardedOpenAIFetch, assertRegionAllowed } from './openai-plan-auth.mjs';
+import { ResponsesWsConnection } from './responses-ws.mjs';
 import { detectGeo } from './geo-guard.mjs';
+
+const zstdCompressAsync = typeof zlib.zstdCompress === 'function' ? promisify(zlib.zstdCompress) : null;
+
+// Compress large JSON request bodies with zstd (Content-Encoding: zstd). Used for OpenAI Responses (documented
+// at POST /v1/responses) and providers that opt in via providers.<id>.zstdRequest (e.g. Grok). Token usage
+// and context are unchanged; the API decompresses the body. Disable with GATEWAY_REQUEST_ZSTD=0.
+async function maybeZstd(str, want) {
+  const raw = Buffer.byteLength(str, 'utf8');
+  if (!want || !zstdCompressAsync || raw < 32 * 1024) return { body: str, rawBody: str, raw, sent: raw, enc: '' };
+  if (String(process.env.GATEWAY_REQUEST_ZSTD ?? process.env.OPENAI_PLAN_ZSTD ?? '1') === '0') return { body: str, rawBody: str, raw, sent: raw, enc: '' };
+  try {
+    let comp = await zstdCompressAsync(Buffer.from(str, 'utf8'), { params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 } });
+    let ratio = raw / Math.max(1, comp.length);
+    if (ratio > 90) {
+      try {
+        comp = await zstdCompressAsync(Buffer.from(str, 'utf8'), { params: { [zlib.constants.ZSTD_c_compressionLevel]: 1 } });
+        ratio = raw / Math.max(1, comp.length);
+      } catch {}
+    }
+    if (comp && comp.length > 0 && ratio <= 90) return { body: comp, rawBody: str, raw, sent: comp.length, enc: 'zstd' };
+  } catch (e) { log('ZSTD-FAIL', short(e, 140)); }
+  return { body: str, rawBody: str, raw, sent: raw, enc: '' };
+}
+
+// Live context display: Claude Code builds the stream-json assistant message usage from Anthropic's
+// message_start, while the exact usage arrives only in message_delta (Responses/OpenAI-chat usage is known
+// at the end). Keep per-session exact totals from the previous turn and put an estimate (previous total +
+// token estimate of the appended request bytes) into message_start so the desktop context ring updates
+// live; message_delta and the saved transcript still carry the exact totals.
+const ctxEstimateBySession = new Map();
+function estimateStartUsage(key, rawBytes) {
+  if (!key) return { input_tokens: 0, output_tokens: 0 };
+  const s = ctxEstimateBySession.get(key);
+  if (!s || !(s.total > 0) || !(s.rawBytes > 0)) return { input_tokens: 0, output_tokens: 0 };
+  const bpt = s.rawBytes / s.total;
+  const bytes = Math.max(0, Number(rawBytes) || 0);
+  const est = bytes >= s.rawBytes ? s.total + (bytes - s.rawBytes) / bpt : bytes / bpt;
+  return { input_tokens: Math.max(0, Math.round(est)), output_tokens: 0 };
+}
+function recordCtxUsage(key, totalInput, rawBytes) {
+  if (!key) return;
+  const total = Number(totalInput) || 0;
+  if (!(total > 0)) return;
+  if (ctxEstimateBySession.size > 200) ctxEstimateBySession.clear();
+  ctxEstimateBySession.set(key, { total, rawBytes: Math.max(0, Number(rawBytes) || 0), ts: Date.now() });
+}
 
 // Some ISPs hand out dead/poisoned A records for Chinese upstreams (e.g. api.minimax.io -> 62.115.252.x on RU ISPs,
 // and even UDP 8.8.8.8/1.1.1.1 may be hijacked). Resolve listed hosts over DNS-over-HTTPS and pick a reachable IPv4 (TCP 443).
@@ -177,6 +228,11 @@ function normalizeConfig(raw) {
     p.protocol = (_proto === 'openai' || _proto === 'responses') ? _proto : 'anthropic';
     p.enabled = p.enabled !== false;
     p.keyOptional = p.keyOptional === true;
+    // Input capabilities: vision/documents default true, audio/video default false; a provider may set them explicitly.
+    if (p.vision !== undefined) p.vision = p.vision !== false;
+    if (p.documents !== undefined) p.documents = p.documents !== false;
+    if (p.audio !== undefined) p.audio = p.audio === true;
+    if (p.video !== undefined) p.video = p.video === true;
   }
   const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
   for (const [id, r] of Object.entries(cfg.routes)) {
@@ -185,6 +241,10 @@ function normalizeConfig(raw) {
     // "contexts" = context sizes the model really supports (first is the default, the largest drives supports_1m/max_input_tokens).
     r.efforts = Array.isArray(r.efforts) ? r.efforts.map((x) => String(x).trim().toLowerCase()).filter((x) => EFFORT_ORDER.includes(x)).sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b)) : [];
     r.contexts = Array.isArray(r.contexts) ? r.contexts.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b) : [];
+    if (r.vision !== undefined) r.vision = r.vision !== false;
+    if (r.documents !== undefined) r.documents = r.documents !== false;
+    if (r.audio !== undefined) r.audio = r.audio === true;
+    if (r.video !== undefined) r.video = r.video === true;
   }
   cfg.roles = cfg.roles && typeof cfg.roles === 'object' && !Array.isArray(cfg.roles) ? cfg.roles : {};
   cfg.roles.tiers = cfg.roles.tiers && typeof cfg.roles.tiers === 'object' && !Array.isArray(cfg.roles.tiers) ? cfg.roles.tiers : {};
@@ -259,6 +319,46 @@ function providerAvailable(provider, keys) {
 
 function routeAvailable(cfg, route, keys) {
   return providerAvailable(route ? cfg.providers[route.provider] : null, keys);
+}
+
+// Effective input capabilities for a route: route overrides provider; defaults are vision/documents=true
+// (binary documents stay off for OpenAI-chat providers, which have no document content part).
+function routeCapabilities(route, provider) {
+  const pick = (key, dflt) => {
+    if (route && route[key] !== undefined) return route[key] === true;
+    if (provider && provider[key] !== undefined) return provider[key] === true;
+    return dflt;
+  };
+  const proto = String((provider && provider.protocol) || 'anthropic');
+  return {
+    vision: pick('vision', true),
+    documents: pick('documents', proto !== 'openai'),
+    audio: pick('audio', false),
+    video: pick('video', false),
+  };
+}
+
+// Media kinds present in an Anthropic /v1/messages payload (text/plain documents always convert to text).
+function mediaNeedsInBody(body) {
+  const need = new Set();
+  const scan = (blocks) => {
+    if (!Array.isArray(blocks)) return;
+    for (const b of blocks) {
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'image') need.add('image');
+      else if (b.type === 'audio') need.add('audio');
+      else if (b.type === 'video') need.add('video');
+      else if (b.type === 'document') {
+        const mt = String((b.source && b.source.media_type) || '').toLowerCase();
+        if (mt.startsWith('audio/')) need.add('audio');
+        else if (mt.startsWith('video/')) need.add('video');
+        else if (!(mt.startsWith('text/') || mt === 'application/json')) need.add('document');
+      }
+      else if (b.type === 'tool_result' && Array.isArray(b.content)) scan(b.content);
+    }
+  };
+  if (body && Array.isArray(body.messages)) for (const m of body.messages) if (m && typeof m === 'object') scan(m.content);
+  return need;
 }
 
 function roleDefaults(cfg, keys) {
@@ -360,31 +460,349 @@ async function geoDecision(cfg, providerId, provider, ctx) {
 // Used for providers with protocol "openai" (e.g. self-hosted vLLM: alfa -> qwen4-35b-a3b).
 const newId = (p) => p + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 
+// ---------- TOKEN ESTIMATION ----------
+// Follows Codex CLI's approximate accounting (codex-rs core/src/context_manager/history.rs):
+// text = ceil(utf8_bytes / 4); a resized inline image costs a fixed 7373 bytes (~1844 tokens), never its base64
+// text; tool-call arguments count as their JSON. Claude's count_tokens endpoint never reaches a model.
+const APPROX_BYTES_PER_TOKEN = 4;
+const RESIZED_IMAGE_BYTES_ESTIMATE = 7373;
+const bytesToTokens = (bytes) => Math.ceil(Math.max(0, Number(bytes) || 0) / APPROX_BYTES_PER_TOKEN);
+const IMAGE_INPUT_TOKENS = bytesToTokens(RESIZED_IMAGE_BYTES_ESTIMATE);
+const PDF_PAGE_TOKENS = 1800;
+const AUDIO_INPUT_TOKENS = 1000;
+
+function estimateAnthropicTokens(body) {
+  let tokens = 0;
+  const addText = (s) => { if (typeof s === 'string' && s) tokens += bytesToTokens(Buffer.byteLength(s, 'utf8')); };
+  const addJson = (v) => { if (v !== undefined) { try { addText(JSON.stringify(v)); } catch {} } };
+  const visitBlock = (b) => {
+    if (typeof b === 'string') return addText(b);
+    if (!b || typeof b !== 'object') return;
+    switch (b.type) {
+      case 'text': case 'output_text': addText(b.text || ''); return;
+      case 'thinking': addText(b.thinking || ''); return;
+      case 'redacted_thinking': return;
+      case 'image': tokens += IMAGE_INPUT_TOKENS; if (b.source && b.source.type === 'url') addText(b.source.url || ''); return;
+      case 'document': {
+        const s = b.source || {};
+        const mt = String(s.media_type || '').toLowerCase();
+        if (s.type === 'text') addText(s.data || '');
+        else if (s.type === 'content') for (const c of (Array.isArray(s.content) ? s.content : [])) visitBlock(c);
+        else if (s.type === 'base64') {
+          const data = typeof s.data === 'string' ? s.data : '';
+          if (mt.startsWith('text/') || mt === 'application/json') { try { addText(Buffer.from(data, 'base64').toString('utf8')); } catch {} }
+          else {
+            let pages = 0;
+            try { pages = (Buffer.from(data.slice(0, 2 * 1024 * 1024), 'base64').toString('latin1').match(/\/Type\s*\/Page\b/g) || []).length; } catch {}
+            tokens += (pages > 0 ? pages : 1) * PDF_PAGE_TOKENS;
+          }
+        } else if (s.type === 'url') addText(s.url || '');
+        if (b.title) addText(String(b.title));
+        return;
+      }
+      case 'audio': case 'video': tokens += AUDIO_INPUT_TOKENS; if (b.source && b.source.type === 'url') addText(b.source.url || ''); return;
+      case 'tool_use': case 'server_tool_use': addText(b.name || ''); addJson(b.input); return;
+      case 'tool_result':
+        if (typeof b.content === 'string') addText(b.content);
+        else if (Array.isArray(b.content)) for (const c of b.content) visitBlock(c);
+        return;
+      default:
+        if (typeof b.text === 'string') addText(b.text);
+        if (typeof b.content === 'string') addText(b.content);
+        else if (Array.isArray(b.content)) for (const c of b.content) visitBlock(c);
+        if (b.input !== undefined) addJson(b.input);
+        return;
+    }
+  };
+  if (typeof body.system === 'string') addText(body.system);
+  else if (Array.isArray(body.system)) for (const b of body.system) visitBlock(b);
+  for (const m of (Array.isArray(body.messages) ? body.messages : [])) {
+    if (!m || typeof m !== 'object') continue;
+    if (typeof m.content === 'string') addText(m.content);
+    else if (Array.isArray(m.content)) for (const b of m.content) visitBlock(b);
+  }
+  if (Array.isArray(body.tools)) addJson(body.tools);
+  if (body.tool_choice && typeof body.tool_choice === 'object') addJson(body.tool_choice);
+  return Math.max(1, Math.ceil(tokens));
+}
+
+// ---------- IMAGE HISTORY LIMIT (stateless providers) ----------
+// Claude Code resends every base64 image in the transcript on each turn. Long agent sessions accumulate
+// dozens of screenshots (a 16 MB body with 13 MB of image base64), which dominates upload time to stateless
+// providers (Anthropic passthrough / Chat Completions / HTTP Responses). Keep only the newest images and
+// replace older ones with a small text placeholder. Stateful Responses WebSocket sessions skip this: the
+// provider already holds the previous turn, so old images are not resent anyway.
+const IMAGE_TRIM_ENABLED = String(process.env.GATEWAY_IMAGE_TRIM ?? '1') !== '0';
+const IMAGE_KEEP_COUNT = Math.max(1, Number(process.env.GATEWAY_IMAGE_KEEP_COUNT || 20));
+const IMAGE_KEEP_BYTES = Math.max(256 * 1024, Number(process.env.GATEWAY_IMAGE_KEEP_BYTES || 6 * 1024 * 1024));
+function trimAnthropicImages(body) {
+  if (!IMAGE_TRIM_ENABLED || !body || !Array.isArray(body.messages)) return null;
+  // Only tool_result images (screenshots/tool outputs) are candidates: images attached by the user in a normal
+  // message are never dropped, and a single tool result's images are kept newest-first under the same budget.
+  const refs = [];
+  const collect = (blocks, inToolResult) => {
+    if (!Array.isArray(blocks)) return;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'image') {
+        if (inToolResult) refs.push({ arr: blocks, idx: i, block: b, size: (b.source && typeof b.source.data === 'string') ? b.source.data.length : 0 });
+      } else if (b.type === 'tool_result' && Array.isArray(b.content)) collect(b.content, true);
+    }
+  };
+  for (const m of body.messages) if (m && typeof m === 'object' && Array.isArray(m.content)) collect(m.content, false);
+  if (!refs.length) return null;
+  const total = refs.length;
+  let bytesBefore = 0;
+  for (const r of refs) bytesBefore += r.size;
+  // Keep the newest suffix that fits the count and byte budget; always keep at least the newest image.
+  let kept = 0, keptBytes = 0, cut = total;
+  for (let i = total - 1; i >= 0; i--) {
+    const r = refs[i];
+    if (kept > 0 && (kept >= IMAGE_KEEP_COUNT || keptBytes + r.size > IMAGE_KEEP_BYTES)) break;
+    kept++; keptBytes += r.size; cut = i;
+  }
+  if (cut === 0) return null;
+  let bytesAfter = bytesBefore;
+  for (let i = 0; i < cut; i++) {
+    const r = refs[i];
+    bytesAfter -= r.size;
+    r.arr[r.idx] = { type: 'text', text: '[image omitted: older tool-result image removed by the gateway image limit (' + kept + ' newest kept)]' };
+  }
+  return { total, kept, dropped: cut, bytesBefore, bytesAfter };
+}
+
+// ---------- IMAGE RESIZE (Codex-like 2048 px limit) ----------
+// Codex resizes prompt images with max side 2048 px before sending (JPEG re-encoded at quality 85, PNG/WebP kept).
+// Doing the same before the image-history trim shrinks screenshots (e.g. 2560x1600 -> 2048x1280) instead of
+// dropping them; results are cached by content hash so repeated turns reuse the same base64 bytes.
+const IMAGE_RESIZE_ENABLED = String(process.env.GATEWAY_IMAGE_RESIZE ?? '1') !== '0';
+const IMAGE_MAX_DIMENSION = Math.max(256, Number(process.env.GATEWAY_IMAGE_MAX_DIMENSION || 2048));
+const IMAGE_RESIZE_CACHE_BYTES = Math.max(4 * 1024 * 1024, Number(process.env.GATEWAY_IMAGE_RESIZE_CACHE_BYTES || 64 * 1024 * 1024));
+const SIPS_BIN = '/usr/bin/sips';
+const IMAGE_MIME_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/heic': 'heic' };
+const imageResizeCache = new Map();
+let imageResizeCacheBytes = 0;
+
+function imageDimensionsFromBuffer(buf) {
+  if (!buf || buf.length < 10) return null;
+  // PNG: signature + IHDR
+  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20);
+    return (w > 0 && h > 0) ? { w, h } : null;
+  }
+  // GIF
+  if (buf.length >= 10 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+    const w = buf.readUInt16LE(6), h = buf.readUInt16LE(8);
+    return (w > 0 && h > 0) ? { w, h } : null;
+  }
+  // JPEG: scan SOF markers
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i++; continue; }
+      let m = buf[i + 1];
+      while (m === 0xff && i + 2 < buf.length) { i++; m = buf[i + 1]; }
+      if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+      if (m === 0xd9 || m === 0xda) break;
+      if (i + 4 > buf.length) break;
+      const len = buf.readUInt16BE(i + 2);
+      if (len < 2) break;
+      if ((m >= 0xc0 && m <= 0xc3) || (m >= 0xc5 && m <= 0xc7) || (m >= 0xc9 && m <= 0xcb) || (m >= 0xcd && m <= 0xcf)) {
+        if (i + 9 <= buf.length) {
+          const h = buf.readUInt16BE(i + 5), w = buf.readUInt16BE(i + 7);
+          return (w > 0 && h > 0) ? { w, h } : null;
+        }
+        break;
+      }
+      i += 2 + len;
+    }
+    return null;
+  }
+  // WebP
+  if (buf.length >= 30 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') {
+    const type = buf.toString('latin1', 12, 16);
+    if (type === 'VP8X') {
+      const w = 1 + buf.readUIntLE(24, 3), h = 1 + buf.readUIntLE(27, 3);
+      return (w > 0 && h > 0) ? { w, h } : null;
+    }
+    if (type === 'VP8 ' && buf.length >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      const w = buf.readUInt16LE(26) & 0x3fff, h = buf.readUInt16LE(28) & 0x3fff;
+      return (w > 0 && h > 0) ? { w, h } : null;
+    }
+    if (type === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+      const b1 = buf[21], b2 = buf[22], b3 = buf[23], b4 = buf[24];
+      const w = 1 + (((b2 & 0x3f) << 8) | b1);
+      const h = 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6));
+      return (w > 0 && h > 0) ? { w, h } : null;
+    }
+  }
+  return null;
+}
+
+function imageDimensionsFromBase64(mime, data) {
+  // Header/markers live near the start; decode only a bounded prefix (base64 4 chars = 3 bytes).
+  try { return imageDimensionsFromBuffer(Buffer.from(data.slice(0, 300000), 'base64')); }
+  catch { return null; }
+}
+
+function cacheResizedImage(key, mime, data) {
+  const bytes = data.length;
+  if (bytes > IMAGE_RESIZE_CACHE_BYTES) return;
+  while (imageResizeCacheBytes + bytes > IMAGE_RESIZE_CACHE_BYTES && imageResizeCache.size) {
+    const firstKey = imageResizeCache.keys().next().value;
+    const victim = imageResizeCache.get(firstKey);
+    imageResizeCache.delete(firstKey);
+    imageResizeCacheBytes -= victim.bytes;
+  }
+  imageResizeCache.set(key, { mime, data, bytes });
+  imageResizeCacheBytes += bytes;
+}
+
+async function resizeImageBase64(mime, data) {
+  const ext = IMAGE_MIME_EXT[mime] || 'png';
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gw-img-'));
+  const inPath = path.join(tmpDir, 'in.' + ext);
+  const outPath = path.join(tmpDir, 'out.' + ext);
+  try {
+    await fs.promises.writeFile(inPath, Buffer.from(data, 'base64'));
+    const args = ['-Z', String(IMAGE_MAX_DIMENSION)];
+    if (ext === 'jpg') args.push('-s', 'format', 'jpeg', '-s', 'formatOptions', '85');
+    args.push(inPath, '--out', outPath);
+    await execFileAsync(SIPS_BIN, args, { timeout: 8000, maxBuffer: 1024 * 1024 });
+    const outBuf = await fs.promises.readFile(outPath);
+    const outDims = imageDimensionsFromBuffer(outBuf);
+    if (outDims && (outDims.w > IMAGE_MAX_DIMENSION || outDims.h > IMAGE_MAX_DIMENSION)) return null;
+    return outBuf.toString('base64');
+  } finally {
+    try { await fs.promises.rm(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+async function resizeAnthropicImages(body) {
+  if (!IMAGE_RESIZE_ENABLED || !body || !Array.isArray(body.messages)) return null;
+  if (!fs.existsSync(SIPS_BIN)) return null;
+  const refs = [];
+  const collect = (blocks) => {
+    if (!Array.isArray(blocks)) return;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'image' && b.source && b.source.type === 'base64' && typeof b.source.data === 'string' && b.source.data) refs.push(b);
+      else if (b.type === 'tool_result' && Array.isArray(b.content)) collect(b.content);
+    }
+  };
+  for (const m of body.messages) if (m && typeof m === 'object' && Array.isArray(m.content)) collect(m.content);
+  if (!refs.length) return null;
+  const stats = { total: refs.length, resized: 0, cached: 0, failures: 0, bytesBefore: 0, bytesAfter: 0 };
+  const tasks = [];
+  for (const b of refs) {
+    const mime = String(b.source.media_type || 'image/png').toLowerCase();
+    const data = b.source.data;
+    const dims = imageDimensionsFromBase64(mime, data);
+    if (!dims || (dims.w <= IMAGE_MAX_DIMENSION && dims.h <= IMAGE_MAX_DIMENSION)) continue;
+    const key = mime + ':' + crypto.createHash('sha1').update(data).digest('hex');
+    const cached = imageResizeCache.get(key);
+    if (cached) {
+      imageResizeCache.delete(key); imageResizeCache.set(key, cached);
+      b.source.data = cached.data; b.source.media_type = cached.mime;
+      stats.resized++; stats.cached++; stats.bytesBefore += data.length; stats.bytesAfter += cached.data.length;
+    } else tasks.push({ b, mime, data, key });
+  }
+  let idx = 0;
+  const worker = async () => {
+    while (idx < tasks.length) {
+      const t = tasks[idx++];
+      try {
+        const out = await resizeImageBase64(t.mime, t.data);
+        if (out && out.length < t.data.length) {
+          cacheResizedImage(t.key, t.mime, out);
+          t.b.source.data = out; t.b.source.media_type = t.mime;
+          stats.resized++; stats.bytesBefore += t.data.length; stats.bytesAfter += out.length;
+        } else {
+          stats.bytesBefore += t.data.length; stats.bytesAfter += t.data.length;
+          if (!out) stats.failures++;
+        }
+      } catch (e) {
+        stats.failures++;
+        log('IMG-RESIZE-FAIL', short(e, 140));
+      }
+    }
+  };
+  if (tasks.length) await Promise.all(Array.from({ length: Math.min(4, tasks.length) }, () => worker()));
+  return stats.resized || stats.failures ? stats : null;
+}
+
+function imageUrlOf(b) {
+  const s = b && b.source;
+  if (!s || typeof s !== 'object') return '';
+  if (s.type === 'base64' && s.data) return 'data:' + (s.media_type || 'image/png') + ';base64,' + s.data;
+  if (s.type === 'url' && s.url) return String(s.url);
+  return '';
+}
+
+function documentTextOf(b) {
+  // Text representation of an Anthropic document block for Chat Completions upstreams (no document
+  // content part): text/plain and JSON are inlined; binary formats become an explicit placeholder.
+  const s = (b && b.source) || {};
+  const title = typeof (b && b.title) === 'string' && b.title ? b.title : '';
+  const mt = String(s.media_type || '').toLowerCase();
+  if (s.type === 'text' && typeof s.data === 'string') return s.data;
+  if (s.type === 'base64' && typeof s.data === 'string' && (mt.startsWith('text/') || mt === 'application/json')) {
+    try { return Buffer.from(s.data, 'base64').toString('utf8'); } catch { return ''; }
+  }
+  if (s.type === 'content' && Array.isArray(s.content)) {
+    return s.content.map((c) => (c && c.type === 'text' ? String(c.text || '') : (c && c.type === 'document' ? documentTextOf(c) : ''))).filter(Boolean).join('\n');
+  }
+  if (s.type === 'url' && s.url) return '[document link: ' + s.url + (title ? ' (' + title + ')' : '') + ']';
+  return '[document: ' + (title || 'file') + (mt ? ' (' + mt + ')' : '') + ' omitted — this provider cannot read binary documents]';
+}
+
 function flattenText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return content == null ? '' : String(content);
   return content.map((b) => {
     if (typeof b === 'string') return b;
-    if (b && b.type === 'text') return String(b.text || '');
-    if (b && b.type === 'image') return '[image]';
-    return '';
+    if (!b || typeof b !== 'object') return '';
+    if (b.type === 'text') return String(b.text || '');
+    if (b.type === 'image') return '[image]';
+    if (b.type === 'document') return documentTextOf(b);
+    if (b.type === 'audio') return '[audio content omitted: not supported by this provider]';
+    if (b.type === 'video') return '[video content omitted: not supported by this provider]';
+    if (b.type === 'tool_result') return flattenText(b.content);
+    return '[unsupported content block: ' + String(b.type || 'unknown') + ']';
   }).filter(Boolean).join('\n');
 }
 
 function blockToOpenAIParts(blocks) {
-  // Anthropic content blocks (user side) -> OpenAI content parts (text + image_url)
+  // Anthropic content blocks (user side) -> OpenAI Chat Completions content parts (text + image_url)
   const parts = [];
   for (const b of blocks) {
     if (typeof b === 'string') { if (b) parts.push({ type: 'text', text: b }); continue; }
     if (!b || typeof b !== 'object') continue;
     if (b.type === 'text') { if (b.text) parts.push({ type: 'text', text: String(b.text) }); }
-    else if (b.type === 'image' && b.source) {
-      if (b.source.type === 'base64' && b.source.data) parts.push({ type: 'image_url', image_url: { url: 'data:' + (b.source.media_type || 'image/png') + ';base64,' + b.source.data } });
-      else if (b.source.type === 'url' && b.source.url) parts.push({ type: 'image_url', image_url: { url: b.source.url } });
+    else if (b.type === 'image') {
+      const url = imageUrlOf(b);
+      if (url) parts.push({ type: 'image_url', image_url: { url } });
+      else parts.push({ type: 'text', text: '[image unavailable]' });
     }
-    // documents / other block types are ignored
+    else if (b.type === 'document') { const t = documentTextOf(b); if (t) parts.push({ type: 'text', text: t }); }
+    else if (b.type === 'audio') parts.push({ type: 'text', text: '[audio content omitted: not supported by this provider]' });
+    else if (b.type === 'video') parts.push({ type: 'text', text: '[video content omitted: not supported by this provider]' });
+    else parts.push({ type: 'text', text: '[unsupported content block: ' + String(b.type || 'unknown') + ']' });
   }
   return parts;
+}
+
+function toolResultImagePartsChat(content) {
+  // Chat Completions `tool` messages cannot carry images; collect them for a follow-up user turn.
+  const out = [];
+  if (!Array.isArray(content)) return out;
+  for (const c of content) {
+    if (!c || typeof c !== 'object') continue;
+    if (c.type === 'image') { const url = imageUrlOf(c); if (url) out.push({ type: 'image_url', image_url: { url } }); }
+  }
+  return out;
 }
 
 function anthropicToOpenAI(body, upstreamModel, allowedEfforts, opts = {}) {
@@ -419,19 +837,21 @@ function anthropicToOpenAI(body, upstreamModel, allowedEfforts, opts = {}) {
     if (typeof content === 'string') { messages.push({ role: 'user', content }); continue; }
     const blocks = Array.isArray(content) ? content : [];
     const toolMsgs = [];
+    const toolImageParts = [];
     const rest = [];
     for (const b of blocks) {
       if (b && typeof b === 'object' && b.type === 'tool_result') {
         toolMsgs.push({ role: 'tool', tool_call_id: b.tool_use_id || '', content: flattenText(b.content) });
+        for (const p of toolResultImagePartsChat(b.content)) toolImageParts.push(p);
       } else rest.push(b);
     }
     for (const tm of toolMsgs) messages.push(tm);
+    if (toolImageParts.length) messages.push({ role: 'user', content: [{ type: 'text', text: '[image content returned by the tool result above]' }, ...toolImageParts] });
     if (rest.length) {
       // only text => plain string (max compatibility); images => parts array with image_url data URLs
-      const hasImage = rest.some((b) => b && b.type === 'image');
       const parts = blockToOpenAIParts(rest);
       if (parts.length || !toolMsgs.length) {
-        if (hasImage) messages.push({ role: 'user', content: parts });
+        if (parts.some((p) => p.type === 'image_url')) messages.push({ role: 'user', content: parts });
         else messages.push({ role: 'user', content: parts.map((p) => p.text || '').join('\n') });
       }
     }
@@ -738,7 +1158,7 @@ async function fetchWithRetry(url, init, label, retries = 2) {
   throw lastErr;
 }
 
-async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null }) {
+async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null, sessionId = '' }) {
   if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=openai'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
   // API key can be optional for OpenAI-protocol providers (self-hosted vLLM: keyOptional:true); others require it.
   const key = provider.apiKeyEnv ? (keys[provider.apiKeyEnv] || '') : '';
@@ -752,9 +1172,23 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
   const headers = { 'content-type': 'application/json', accept: stream ? 'text/event-stream' : 'application/json' };
   if (key) headers.authorization = 'Bearer ' + key;
   const meta = { reqModel, upstreamModel, routeId };
+  const zb = await maybeZstd(JSON.stringify(oaReq), provider.zstdRequest === true);
+  if (zb.enc) headers['content-encoding'] = zb.enc;
+  const ctxKey = sessionId ? providerId + '|' + sessionId : '';
+  const startUsage = estimateStartUsage(ctxKey, zb.raw);
   try {
-    const upstream = await fetchWithRetry(provider.baseUrl + '/chat/completions', { method: 'POST', headers, body: JSON.stringify(oaReq) }, providerId + '/chat');
-    log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=openai');
+    let upstream = await fetchWithRetry(provider.baseUrl + '/chat/completions', { method: 'POST', headers, body: zb.body }, providerId + '/chat');
+    if (!upstream.ok && zb.enc && [400, 413, 415].includes(upstream.status)) {
+      let preview = '';
+      try { preview = (await upstream.clone().text()).replace(/\s+/g, ' ').slice(0, 140); } catch {}
+      try {
+        const h2 = { ...headers }; delete h2['content-encoding'];
+        const r2 = await fetchWithRetry(provider.baseUrl + '/chat/completions', { method: 'POST', headers: h2, body: zb.rawBody }, providerId + '/chat');
+        if (r2.ok) { upstream = r2; zb.enc = ''; zb.sent = zb.raw; }
+      } catch {}
+      log('ZSTD-RETRY', 'provider=' + providerId, 'status=' + upstream.status, preview);
+    }
+    log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=openai', 'up=' + zb.sent + '/' + zb.raw + (zb.enc ? ' enc=' + zb.enc : ''));
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => '');
       log('UPERR', upstream.status, errText.slice(0, 400));
@@ -772,6 +1206,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
         if (j && Array.isArray(j.choices) && j.choices[0] && j.choices[0].finish_reason === 'length' && toolUses.length) truncatedIds.add(toolUses[toolUses.length - 1].id);
         out.safeguard_results = await buildSafeguardResults(safeguards, toolUses, jsonBody && jsonBody.messages, { truncatedIds });
       }
+      recordCtxUsage(ctxKey, j && j.usage && j.usage.prompt_tokens, zb.raw);
       json(res, 200, out);
       log('DONE', 200, 'provider=' + providerId, 'proto=openai', 'stop=' + out.stop_reason, 'in=' + out.usage.input_tokens, 'out=' + out.usage.output_tokens, 'tool_use=' + out.content.filter((b) => b.type === 'tool_use').length);
       return;
@@ -798,7 +1233,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
       for (const b of open.slice().sort((a, b) => a.index - b.index)) sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: b.index });
       open = []; textBlock = null; thinkingBlock = null;
     };
-    sseWrite(res, 'message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+    sseWrite(res, 'message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [], stop_reason: null, stop_sequence: null, usage: startUsage } });
     const handleDelta = (chunk) => {
       if (chunk && chunk.usage) usageRaw = chunk.usage;
       const choice = (chunk && chunk.choices && chunk.choices[0]) || null;
@@ -896,6 +1331,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
     const hasTool = toolEntries.length > 0;
     const stopReason = mapStopReason(finishReason, hasTool);
     const u = usageFromOpenAI(usageRaw);
+    recordCtxUsage(ctxKey, usageRaw && usageRaw.prompt_tokens, zb.raw);
     const deltaOut = { stop_reason: stopReason, stop_sequence: null };
     if (safeguards) {
       const toolUses = toolEntries.map((e) => {
@@ -919,6 +1355,56 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
     if (!res.headersSent) json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e))); else try { res.end(); } catch {}
   }
   return { ok: true };
+}
+
+// Anthropic content blocks -> OpenAI Responses input content items (input_text / input_image / input_file).
+function responsesDocumentParts(b) {
+  const s = (b && b.source) || {};
+  const title = typeof (b && b.title) === 'string' && b.title ? b.title : '';
+  const mt = String(s.media_type || '').toLowerCase();
+  if (s.type === 'text') return s.data ? [{ type: 'input_text', text: String(s.data) }] : [];
+  if (s.type === 'content') { const out = []; for (const c of (Array.isArray(s.content) ? s.content : [])) out.push(...responsesPartsFromBlocks([c])); return out; }
+  if (s.type === 'base64' && s.data) {
+    if (mt.startsWith('text/') || mt === 'application/json') {
+      let txt = ''; try { txt = Buffer.from(String(s.data), 'base64').toString('utf8'); } catch {}
+      return txt ? [{ type: 'input_text', text: txt }] : [];
+    }
+    if (mt === 'application/pdf' || !mt) return [{ type: 'input_file', filename: title || 'document.pdf', file_data: 'data:' + (mt || 'application/pdf') + ';base64,' + s.data }];
+    return [{ type: 'input_text', text: '[document: ' + (title || 'file') + ' (' + mt + ') omitted — this provider cannot read this document type]' }];
+  }
+  if (s.type === 'url' && s.url) return [{ type: 'input_file', file_url: String(s.url) }];
+  return [{ type: 'input_text', text: '[document' + (title ? ': ' + title : '') + ' omitted: unsupported source]' }];
+}
+
+function responsesPartsFromBlocks(blocks) {
+  const out = [];
+  for (const b of blocks) {
+    if (typeof b === 'string') { if (b) out.push({ type: 'input_text', text: b }); continue; }
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text') { if (b.text) out.push({ type: 'input_text', text: String(b.text) }); }
+    else if (b.type === 'image') {
+      const url = imageUrlOf(b);
+      if (url) out.push({ type: 'input_image', image_url: url });
+      else out.push({ type: 'input_text', text: '[image unavailable]' });
+    }
+    else if (b.type === 'document') for (const p of responsesDocumentParts(b)) out.push(p);
+    else if (b.type === 'tool_result') { const o = responsesToolOutput(b.content); if (Array.isArray(o)) for (const p of o) out.push(p); else if (o) out.push({ type: 'input_text', text: o }); }
+    else if (b.type === 'audio') out.push({ type: 'input_text', text: '[audio content omitted: not supported by this provider]' });
+    else if (b.type === 'video') out.push({ type: 'input_text', text: '[video content omitted: not supported by this provider]' });
+    else out.push({ type: 'input_text', text: '[unsupported content block: ' + String(b.type || 'unknown') + ']' });
+  }
+  return out;
+}
+
+function responsesToolOutput(content) {
+  // Text-only tool output stays a plain string (compact, previous shape); images/files become structured
+  // content items (same shape as Codex FunctionCallOutputContentItem: input_text / input_image / input_file).
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return flattenText(content);
+  const items = responsesPartsFromBlocks(content);
+  if (!items.length) return '';
+  if (items.every((p) => p.type === 'input_text')) return items.map((p) => p.text || '').join('\n');
+  return items;
 }
 
 function anthropicToResponses(body, upstreamModel, allowedEfforts, opts = {}) {
@@ -969,20 +1455,17 @@ function anthropicToResponses(body, upstreamModel, allowedEfforts, opts = {}) {
     if (typeof content === 'string') { if (content) input.push({ role: 'user', content }); continue; }
     const blocks = Array.isArray(content) ? content : [];
     const parts = [];
-    let hasImage = false;
     for (const b of blocks) {
       if (!b || typeof b !== 'object') continue;
       if (b.type === 'tool_result') {
-        input.push({ type: 'function_call_output', call_id: String(b.tool_use_id || ''), output: flattenText(b.content) });
-      } else if (b.type === 'text') {
-        if (b.text) parts.push({ type: 'input_text', text: String(b.text) });
-      } else if (b.type === 'image' && b.source) {
-        if (b.source.type === 'base64' && b.source.data) { parts.push({ type: 'input_image', image_url: 'data:' + (b.source.media_type || 'image/png') + ';base64,' + b.source.data }); hasImage = true; }
-        else if (b.source.type === 'url' && b.source.url) { parts.push({ type: 'input_image', image_url: b.source.url }); hasImage = true; }
+        input.push({ type: 'function_call_output', call_id: String(b.tool_use_id || ''), output: responsesToolOutput(b.content) });
+      } else {
+        for (const p of responsesPartsFromBlocks([b])) parts.push(p);
       }
     }
     if (parts.length) {
-      if (!hasImage) input.push({ role: 'user', content: parts.map((p) => p.text || '').join('\n') });
+      const hasMedia = parts.some((p) => p.type === 'input_image' || p.type === 'input_file');
+      if (!hasMedia) input.push({ role: 'user', content: parts.map((p) => p.text || '').join('\n') });
       else input.push({ role: 'user', content: parts });
     }
   }
@@ -1009,6 +1492,105 @@ function anthropicToResponses(body, upstreamModel, allowedEfforts, opts = {}) {
 // next request of the same conversation — the mechanism official Codex CLI uses for cache affinity.
 const oaiTurnStateBySession = new Map();
 
+// ---------- STATEFUL RESPONSES WEBSOCKET CHAINS (ChatGPT plan) ----------
+// wss://api.openai.com/v1/responses keeps previous_response_id state on the socket even with store:false,
+// so after the first turn the gateway sends only new input items (like Codex CLI). The chain is keyed by
+// Claude Code session + model; a new socket loses the chain (previous_response_id is socket-scoped).
+const RESPONSES_WS_ENABLED = String(process.env.GATEWAY_RESPONSES_WS ?? '1') !== '0';
+const RESPONSES_WS_MAX_SESSIONS = Math.max(1, Number(process.env.GATEWAY_RESPONSES_WS_MAX_SESSIONS || 64));
+const RESPONSES_WS_IDLE_MS = Math.max(30000, Number(process.env.GATEWAY_RESPONSES_WS_IDLE_MS || 10 * 60 * 1000));
+const RESPONSES_WS_REQUEST_TIMEOUT_MS = Math.max(60000, Number(process.env.GATEWAY_RESPONSES_WS_TIMEOUT_MS || 20 * 60 * 1000));
+
+function responsesWsEligible(provider, sessionId) {
+  if (!RESPONSES_WS_ENABLED || !sessionId || !provider) return false;
+  if (provider.ws === false || provider.protocol !== 'responses') return false;
+  try {
+    const u = new URL(String(provider.baseUrl || ''));
+    return u.protocol === 'https:' && u.hostname.toLowerCase() === 'api.openai.com';
+  } catch { return false; }
+}
+
+function stableJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableJson).join(',') + ']';
+  if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k])).join(',') + '}';
+  return JSON.stringify(v);
+}
+
+function responsesItemSignature(item) {
+  if (item && typeof item === 'object' && item.type === 'function_call') {
+    let args = item.arguments;
+    if (typeof args === 'string') { try { args = stableJson(JSON.parse(args)); } catch {} }
+    else if (args !== undefined) args = stableJson(args);
+    return 'fc|' + String(item.call_id || '') + '|' + String(item.name || '') + '|' + String(args);
+  }
+  return JSON.stringify(item);
+}
+
+function responsesInputKeys(input) {
+  const keys = new Array(input.length);
+  for (let i = 0; i < input.length; i++) {
+    const sig = responsesItemSignature(input[i]);
+    keys[i] = sig.length + ':' + crypto.createHash('sha1').update(sig).digest('hex');
+  }
+  return keys;
+}
+
+function responsesPropsKey(rReq) {
+  const rest = { ...rReq };
+  delete rest.input;
+  return crypto.createHash('sha1').update(JSON.stringify(rest)).digest('hex');
+}
+
+const responsesWsChains = new Map();
+
+function getResponsesWsChain(key, log) {
+  let st = responsesWsChains.get(key);
+  if (st) return st;
+  const client = new ResponsesWsConnection({
+    getToken: () => getOpenAIPlanAccessToken(log),
+    log,
+    headers: (() => {
+      const sid = key.split('|')[0];
+      return sid ? { 'session-id': sid, 'thread-id': sid } : {};
+    })(),
+    onClose: (err) => {
+      const cur = responsesWsChains.get(key);
+      if (!cur || cur.client !== client) return;
+      cur.responseId = ''; cur.inputKeys = null; cur.assistantKeys = []; cur.propsKey = '';
+      log('WS-CLOSE', 'key=' + key.slice(0, 12), short(err, 100));
+    },
+    requestTimeoutMs: RESPONSES_WS_REQUEST_TIMEOUT_MS,
+  });
+  st = { key, client, responseId: '', inputKeys: null, assistantKeys: [], propsKey: '', busy: false, lastUsed: Date.now(), idleTimer: null };
+  responsesWsChains.set(key, st);
+  if (responsesWsChains.size > RESPONSES_WS_MAX_SESSIONS) {
+    let victimKey = '', victim = null;
+    for (const [k, v] of responsesWsChains) {
+      if (k === key || v.busy) continue;
+      if (!victim || v.lastUsed < victim.lastUsed) { victim = v; victimKey = k; }
+    }
+    if (victim) {
+      log('WS-EVICT', 'key=' + victimKey.slice(0, 12));
+      try { victim.client.close('evict'); } catch {}
+      if (victim.idleTimer) clearTimeout(victim.idleTimer);
+      responsesWsChains.delete(victimKey);
+    }
+  }
+  return st;
+}
+
+function touchResponsesWsChain(st, log) {
+  st.lastUsed = Date.now();
+  if (st.idleTimer) clearTimeout(st.idleTimer);
+  st.idleTimer = setTimeout(() => {
+    if (st.busy) return;
+    try { st.client.close('idle'); } catch {}
+    responsesWsChains.delete(st.key);
+    log('WS-IDLE-CLOSE', 'key=' + st.key.slice(0, 12));
+  }, RESPONSES_WS_IDLE_MS);
+  if (st.idleTimer.unref) st.idleTimer.unref();
+}
+
 async function handleResponses({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null, promptCacheKey = '', sessionId = '' }) {
   if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=responses'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
   // OAuth access token (SiWC). getAccessToken refreshes lazily ONLY here, inside a user-triggered request;
@@ -1033,35 +1615,16 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     const ts = oaiTurnStateBySession.get(sessionId);
     if (ts) headers['x-codex-turn-state'] = ts;
   }
-  let upstream;
-  try {
-    upstream = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers, body: JSON.stringify(rReq) }, log);
-  } catch (e) {
-    const emsg = String(e && e.message || e);
-    log('ERR', short(e, 300), 'provider=' + providerId, 'proto=responses');
-    if (/not available from your region/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 403, errBody('permission_error', 'The provider is temporarily unavailable. Please try again later.')); }
-    if (/Region check unavailable|no valid country|Refusing/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 503, errBody('api_error', 'The provider is temporarily unavailable. Please try again later.')); }
-    if (roleRetry) return { retry: true, status: 502, reason: short(e, 120) };
-    if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream fetch failed: ' + emsg));
-    return { ok: false };
-  }
-  log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=responses');
-  if (sessionId) {
-    const ts = upstream.headers.get('x-codex-turn-state');
-    if (ts) {
-      if (oaiTurnStateBySession.size > 500) oaiTurnStateBySession.clear();
-      oaiTurnStateBySession.set(sessionId, ts);
-    }
-  }
-  if (!upstream.ok) {
-    const errText = await upstream.text().catch(() => '');
-    let code = '', msg = '';
-    try { const ej = JSON.parse(errText); const er = (ej && ej.error) || ej || {}; code = er.code || er.type || ''; msg = er.message || ''; } catch {}
-    log('UPERR', upstream.status, (code ? 'code=' + code : ''), String(msg || errText).slice(0, 320));
-    if (roleRetry && roleFallbackStatus(upstream.status)) return { retry: true, status: upstream.status, reason: 'HTTP ' + upstream.status + (code ? ' ' + code : '') };
-    const text = 'OpenAI plan upstream ' + upstream.status + (code ? ' [' + code + ']' : '') + ': ' + (msg || errText.slice(0, 600));
-    return json(res, upstream.status, errBody('api_error', text));
-  }
+  const rReqJson = JSON.stringify(rReq);
+  const fullRaw = Buffer.byteLength(rReqJson, 'utf8');
+  const ctxKey = sessionId ? providerId + '|' + sessionId : '';
+  const startUsage = estimateStartUsage(ctxKey, fullRaw);
+
+  // Abort upstream work when the client goes away (stop/retry/restart): abandoned large uploads otherwise keep
+  // saturating the uplink and retries crawl behind them (seen in the smeta "Привет" stall).
+  const abortCtl = new AbortController();
+  let clientGone = false;
+  res.once('close', () => { if (!res.writableEnded) { clientGone = true; try { abortCtl.abort(); } catch {} } });
 
   const msgId = 'msg_' + newId('gw');
   const toolsMap = new Map(); // key -> { key, id, name, args, started, index, emitted }
@@ -1189,38 +1752,217 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     handleEvent(ev);
     return completed;
   };
-
-  if (clientStream) {
+  const beginSse = () => {
+    if (!clientStream || res.headersSent) return;
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
-    sseWrite(res, 'message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
-  }
-  try {
-    if (upstream.body) {
-      for await (const chunk of upstream.body) {
-        buf += decoder.decode(chunk, { stream: true });
-        let sep;
-        while ((sep = buf.search(/\r?\n\r?\n/)) !== -1) {
-          const raw = buf.slice(0, sep);
-          buf = buf.slice(sep + (buf[sep] === '\r' ? 4 : 2));
-          if (processFrame(raw)) break;
+    sseWrite(res, 'message_start', { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [], stop_reason: null, stop_sequence: null, usage: startUsage } });
+  };
+  const assistantKeysNow = () => {
+    const items = [];
+    if (text) items.push({ role: 'assistant', content: text });
+    for (const e of toolsMap.values()) items.push({ type: 'function_call', call_id: e.id || '', name: e.name || '', arguments: e.args || '{}' });
+    return responsesInputKeys(items);
+  };
+
+  // ---------- stateful WebSocket transport ----------
+  const wsKey = responsesWsEligible(provider, sessionId) ? sessionId + '|' + upstreamModel : '';
+  let wsFinished = false;
+  let wsMeta = '';
+  if (wsKey) {
+    const st = getResponsesWsChain(wsKey, log);
+    if (st.busy) {
+      log('WS-BUSY', 'provider=' + providerId, 'key=' + wsKey.slice(0, 12));
+    } else {
+      st.busy = true;
+      try {
+        const nextKeys = responsesInputKeys(rReq.input);
+        const propsKey = responsesPropsKey(rReq);
+        let mode = 'full', deltaInput = null, prevId = '';
+        if (st.client.isOpen && st.responseId && st.inputKeys && st.propsKey === propsKey && nextKeys.length > st.inputKeys.length) {
+          const prevLen = st.inputKeys.length;
+          let prefixOk = true;
+          for (let i = 0; i < prevLen; i++) { if (nextKeys[i] !== st.inputKeys[i]) { prefixOk = false; break; } }
+          if (prefixOk) {
+            const aKeys = st.assistantKeys || [];
+            let assistantOk = prevLen + aKeys.length <= nextKeys.length;
+            if (assistantOk) for (let j = 0; j < aKeys.length; j++) { if (nextKeys[prevLen + j] !== aKeys[j]) { assistantOk = false; break; } }
+            const start = prevLen + aKeys.length;
+            if (assistantOk && nextKeys.length > start) { deltaInput = rReq.input.slice(start); mode = 'delta'; prevId = st.responseId; }
+          }
         }
-        if (completed) break;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const useDelta = attempt === 0 && mode === 'delta' && !!deltaInput && !!prevId;
+          const wsInput = useDelta ? deltaInput : rReq.input;
+          const payload = { type: 'response.create', ...rReq, input: wsInput };
+          if (useDelta) payload.previous_response_id = prevId;
+          const pBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+          let firstEvent = true;
+          let sawEvent = false;
+          try {
+            if (!st.client.isOpen) {
+              await assertRegionAllowed(log);
+              await st.client.connect();
+            }
+            log('WS-REQ', 'provider=' + providerId, 'key=' + wsKey.slice(0, 12), 'mode=' + (useDelta ? 'delta' : 'full'), 'items=' + wsInput.length, 'bytes=' + pBytes + '/' + fullRaw, 'prev=' + (useDelta ? String(prevId).slice(0, 20) : '-'));
+            const evResp = await st.client.request(payload, (ev) => {
+              if (firstEvent) {
+                firstEvent = false; sawEvent = true;
+                log('UP', 200, 'websocket', 'provider=' + providerId, 'proto=responses', 'ws=' + (useDelta ? 'delta' : 'full'), 'up=' + pBytes + '/' + fullRaw);
+                beginSse();
+              }
+              handleEvent(ev);
+            }, { timeoutMs: RESPONSES_WS_REQUEST_TIMEOUT_MS, signal: abortCtl.signal });
+            if (evResp && (evResp.type === 'response.completed' || evResp.type === 'response.incomplete')) {
+              finalResp = finalResp || evResp.response || {};
+              completed = true;
+            }
+            st.responseId = (finalResp && finalResp.id) || '';
+            st.inputKeys = nextKeys;
+            st.propsKey = propsKey;
+            st.assistantKeys = assistantKeysNow();
+            wsMeta = useDelta ? 'delta' : 'full';
+            touchResponsesWsChain(st, log);
+            wsFinished = true;
+            break;
+          } catch (e) {
+            const msg = short(e, 400);
+            if (clientGone || abortCtl.signal.aborted) {
+              log('CLIENT-ABORT', 'provider=' + providerId, 'ws');
+              st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = '';
+              return { ok: false };
+            }
+            if (attempt === 0 && useDelta && /previous_response_id/i.test(msg)) {
+              log('WS-RETRY-FULL', 'provider=' + providerId, msg);
+              st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = '';
+              mode = 'full'; deltaInput = null; prevId = '';
+              continue;
+            }
+            if (e && e.wsError) {
+              const nonRetryable = /context_length|invalid|not_found|bad_request/i.test(String(e.code || '') + ' ' + msg);
+              log('ERR', msg, 'provider=' + providerId, 'proto=responses', 'ws');
+              if (roleRetry && !res.headersSent && !nonRetryable) return { retry: true, status: 502, reason: msg };
+              if (!res.headersSent) {
+                const status = nonRetryable ? 400 : 502;
+                const type = nonRetryable ? 'invalid_request_error' : 'api_error';
+                return json(res, status, errBody(type, 'OpenAI plan upstream ' + msg));
+              }
+              try { sseWrite(res, 'error', errBody('api_error', 'upstream stream error: ' + msg)); } catch {}
+              try { res.end(); } catch {}
+              log('DONE', 500, 'provider=' + providerId, 'proto=responses', 'stream_error', 'ws');
+              return { ok: false };
+            }
+            if (!res.headersSent && !sawEvent && !clientGone) {
+              log('WS-FALLBACK', 'provider=' + providerId, msg);
+              st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = '';
+              break;
+            }
+            if (clientGone) { st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = ''; log('CLIENT-ABORT', 'provider=' + providerId, 'ws'); return { ok: false }; }
+            log('ERR', msg, 'provider=' + providerId, 'proto=responses', 'ws');
+            if (roleRetry && !res.headersSent) return { retry: true, status: 502, reason: msg };
+            if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream responses error: ' + msg));
+            try { sseWrite(res, 'error', errBody('api_error', 'upstream stream error: ' + short(e, 200))); } catch {}
+            try { res.end(); } catch {}
+            log('DONE', 500, 'provider=' + providerId, 'proto=responses', 'stream_error', 'ws');
+            return { ok: false };
+          }
+        }
+      } finally { st.busy = false; }
+    }
+  }
+
+  // ---------- plain HTTP POST transport (fallback / WS disabled / no session id) ----------
+  if (!wsFinished) {
+    const zb = await maybeZstd(rReqJson, true);
+    if (zb.enc) headers['content-encoding'] = zb.enc;
+    const upstreamSignal = (typeof AbortSignal.any === 'function') ? AbortSignal.any([abortCtl.signal, AbortSignal.timeout(1200000)]) : abortCtl.signal;
+    let upstream;
+    try {
+      upstream = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers, body: zb.body, signal: upstreamSignal }, log);
+    } catch (e) {
+      if (clientGone) { log('CLIENT-ABORT', 'provider=' + providerId); return { ok: false }; }
+      if (zb.enc) {
+        try {
+          const h2 = { ...headers }; delete h2['content-encoding'];
+          upstream = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers: h2, body: zb.rawBody, signal: upstreamSignal }, log);
+          log('ZSTD-RETRY', 'provider=' + providerId, 'network-fallback');
+          zb.enc = ''; zb.sent = zb.raw;
+        } catch {}
+      }
+      if (!upstream) {
+        const emsg = String(e && e.message || e);
+        log('ERR', short(e, 300), 'provider=' + providerId, 'proto=responses');
+        if (/not available from your region/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 403, errBody('permission_error', 'The provider is temporarily unavailable. Please try again later.')); }
+        if (/Region check unavailable|no valid country|Refusing/i.test(emsg)) { log('GEO-BLOCK', 'provider=' + providerId, 'dispatch-blocked'); return json(res, 503, errBody('api_error', 'The provider is temporarily unavailable. Please try again later.')); }
+        if (roleRetry) return { retry: true, status: 502, reason: short(e, 120) };
+        if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream fetch failed: ' + emsg));
+        return { ok: false };
       }
     }
-    if (!completed) {
-      buf += decoder.decode();
-      if (buf.trim()) { for (const raw of buf.split(/\r?\n\r?\n/)) if (processFrame(raw)) break; }
+    if (upstream && !upstream.ok && zb.enc && [400, 413, 415].includes(upstream.status)) {
+      let preview = '';
+      try { preview = (await upstream.clone().text()).replace(/\s+/g, ' ').slice(0, 140); } catch {}
+      try {
+        const h2 = { ...headers }; delete h2['content-encoding'];
+        const r2 = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers: h2, body: zb.rawBody, signal: upstreamSignal }, log);
+        if (r2.ok) { upstream = r2; zb.enc = ''; zb.sent = zb.raw; }
+      } catch {}
+      log('ZSTD-RETRY', 'provider=' + providerId, 'status=' + upstream.status, preview);
     }
-    if (!completed) throw new Error('responses stream ended without response.completed');
-  } catch (e) {
-    log('ERR', short(e, 300), 'provider=' + providerId, 'proto=responses');
-    if (roleRetry && !res.headersSent) return { retry: true, status: 502, reason: short(e, 120) };
-    if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream responses error: ' + short(e, 250)));
-    try { sseWrite(res, 'error', errBody('api_error', 'upstream stream error: ' + short(e, 200))); } catch {}
-    try { res.end(); } catch {}
-    log('DONE', 500, 'provider=' + providerId, 'proto=responses', 'stream_error');
-    return { ok: false };
+    log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=responses', 'up=' + zb.sent + '/' + zb.raw + (zb.enc ? ' enc=' + zb.enc : ''));
+    if (sessionId) {
+      const ts = upstream.headers.get('x-codex-turn-state');
+      if (ts) {
+        if (oaiTurnStateBySession.size > 500) oaiTurnStateBySession.clear();
+        oaiTurnStateBySession.set(sessionId, ts);
+      }
+    }
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => '');
+      let code = '', msg = '';
+      try { const ej = JSON.parse(errText); const er = (ej && ej.error) || ej || {}; code = er.code || er.type || ''; msg = er.message || ''; } catch {}
+      log('UPERR', upstream.status, (code ? 'code=' + code : ''), String(msg || errText).slice(0, 320));
+      if (roleRetry && roleFallbackStatus(upstream.status)) return { retry: true, status: upstream.status, reason: 'HTTP ' + upstream.status + (code ? ' ' + code : '') };
+      const errOut = 'OpenAI plan upstream ' + upstream.status + (code ? ' [' + code + ']' : '') + ': ' + (msg || errText.slice(0, 600));
+      return json(res, upstream.status, errBody('api_error', errOut));
+    }
+    if (wsKey) {
+      const st = responsesWsChains.get(wsKey);
+      if (st) { st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = ''; }
+    }
+    beginSse();
+    try {
+      if (upstream.body) {
+        for await (const chunk of upstream.body) {
+          if (clientGone) break;
+          buf += decoder.decode(chunk, { stream: true });
+          let sep;
+          while ((sep = buf.search(/\r?\n\r?\n/)) !== -1) {
+            const raw = buf.slice(0, sep);
+            buf = buf.slice(sep + (buf[sep] === '\r' ? 4 : 2));
+            if (processFrame(raw)) break;
+          }
+          if (completed) break;
+        }
+      }
+      if (!completed && !clientGone) {
+        buf += decoder.decode();
+        if (buf.trim()) { for (const raw of buf.split(/\r?\n\r?\n/)) if (processFrame(raw)) break; }
+      }
+      if (!completed) {
+        if (clientGone) { log('CLIENT-ABORT', 'provider=' + providerId); return { ok: false }; }
+        throw new Error('responses stream ended without response.completed');
+      }
+    } catch (e) {
+      log('ERR', short(e, 300), 'provider=' + providerId, 'proto=responses');
+      if (roleRetry && !res.headersSent) return { retry: true, status: 502, reason: short(e, 120) };
+      if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream responses error: ' + short(e, 250)));
+      try { sseWrite(res, 'error', errBody('api_error', 'upstream stream error: ' + short(e, 200))); } catch {}
+      try { res.end(); } catch {}
+      log('DONE', 500, 'provider=' + providerId, 'proto=responses', 'stream_error');
+      return { ok: false };
+    }
   }
+  if (clientGone) { log('CLIENT-ABORT', 'provider=' + providerId); return { ok: false }; }
 
   const toolEntries = [...toolsMap.values()];
   const hasTool = toolEntries.length > 0;
@@ -1233,8 +1975,11 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
   const writeTok = Number((usageRaw.input_tokens_details && usageRaw.input_tokens_details.cache_write_tokens) || 0) || 0;
   const outTok = Number(usageRaw.output_tokens || 0) || 0;
   const usage = { input_tokens: Math.max(0, inTotal - cachedTok - writeTok), output_tokens: outTok, cache_read_input_tokens: cachedTok, cache_creation_input_tokens: writeTok };
+  recordCtxUsage(ctxKey, inTotal, fullRaw);
 
+  const wsTag = wsMeta ? ' ws=' + wsMeta : '';
   if (clientStream) {
+    beginSse();
     for (const e of toolEntries) { if (!e.started) ensureToolBlock(e); }
     closeThinking();
     if (textBlock !== null) closeText();
@@ -1254,7 +1999,7 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     sseWrite(res, 'message_delta', { type: 'message_delta', delta: deltaOut, usage });
     sseWrite(res, 'message_stop', { type: 'message_stop' });
     res.end();
-    log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stream', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'cr=' + cachedTok, 'cw=' + writeTok, 'out=' + outTok, 'tool_use=' + toolEntries.length);
+    log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stream', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'cr=' + cachedTok, 'cw=' + writeTok, 'out=' + outTok, 'tool_use=' + toolEntries.length + wsTag);
     return { ok: true };
   }
 
@@ -1269,11 +2014,11 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     out.safeguard_results = await buildSafeguardResults(safeguards, toolUses, jsonBody && jsonBody.messages, {});
   }
   json(res, 200, out);
-  log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'cr=' + cachedTok, 'cw=' + writeTok, 'out=' + outTok, 'tool_use=' + toolEntries.length);
+  log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'cr=' + cachedTok, 'cw=' + writeTok, 'out=' + outTok, 'tool_use=' + toolEntries.length + wsTag);
   return { ok: true };
 }
 
-async function handleAnthropic({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, body, originalEffort, reqHeaders, roleRetry = false, safeguards = null }) {
+async function handleAnthropic({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, body, originalEffort, reqHeaders, roleRetry = false, safeguards = null, sessionId = '' }) {
   const key = keys[provider.apiKeyEnv || ''] || '';
   if (!key) {
     log('ERR', 'missing key', 'provider=' + providerId, 'env=' + (provider.apiKeyEnv || '?'));
@@ -1301,10 +2046,17 @@ async function handleAnthropic({ res, providerId, provider, routeId, upstreamMod
     if (betas.length) headers['anthropic-beta'] = betas.join(',');
   }
   if (reqHeaders && reqHeaders['accept']) headers['accept'] = reqHeaders['accept'];
+  const ctxBytes = Buffer.byteLength(String(upBody || ''), 'utf8');
+  const ctxKey = sessionId ? providerId + '|' + sessionId : '';
+  const startUsage = estimateStartUsage(ctxKey, ctxBytes);
+  const abortCtl = new AbortController();
+  let clientGone = false;
+  res.once('close', () => { if (!res.writableEnded) { clientGone = true; try { abortCtl.abort(); } catch {} } });
   let upstream;
   try {
-    upstream = await fetchWithRetry(provider.baseUrl + '/v1/messages', { method: 'POST', headers, body: upBody }, providerId + '/messages');
+    upstream = await fetchWithRetry(provider.baseUrl + '/v1/messages', { method: 'POST', headers, body: upBody, signal: abortCtl.signal }, providerId + '/messages');
   } catch (e) {
+    if (clientGone) { log('CLIENT-ABORT', 'provider=' + providerId); return { ok: false }; }
     log('ERR', short(e, 300), 'provider=' + providerId);
     if (roleRetry) return { retry: true, status: 502, reason: 'fetch failed' };
     if (!res.headersSent) return json(res, 502, errBody('api_error', 'upstream fetch failed: ' + String(e)));
@@ -1325,6 +2077,11 @@ async function handleAnthropic({ res, providerId, provider, routeId, upstreamMod
     const text = await upstream.text().catch(() => '');
     let out = null;
     try { out = JSON.parse(text); } catch {}
+    if (out && typeof out === 'object') {
+      const u = out.usage || {};
+      const total = (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0);
+      if (total > 0) recordCtxUsage(ctxKey, total, ctxBytes);
+    }
     if (out && typeof out === 'object' && safeguards) {
       const blocks = Array.isArray(out.content) ? out.content : [];
       const toolUses = blocks.filter((b) => b && b.type === 'tool_use').map((b) => ({ id: b.id, name: b.name, input: b.input }));
@@ -1352,6 +2109,15 @@ async function handleAnthropic({ res, providerId, provider, routeId, upstreamMod
     let data = null;
     if (dataStr) { try { data = JSON.parse(dataStr); } catch {} }
     if (data && typeof data === 'object') {
+      if (data.type === 'message_start' && startUsage.input_tokens > 0 && data.message) {
+        const u = data.message.usage || {};
+        const known = (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0);
+        if (!(known > 0)) {
+          data.message.usage = { ...u, input_tokens: startUsage.input_tokens, output_tokens: Number(u.output_tokens) || 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+          try { res.write('event: message_start\ndata: ' + JSON.stringify(data) + '\n\n'); } catch {}
+          return;
+        }
+      }
       if (data.type === 'content_block_start') {
         const cb = data.content_block || {};
         if (cb.type === 'tool_use') toolBlocks.set(data.index, { id: cb.id || '', name: cb.name || '', args: '' });
@@ -1360,6 +2126,11 @@ async function handleAnthropic({ res, providerId, provider, routeId, upstreamMod
         if (d.type === 'input_json_delta' && toolBlocks.has(data.index)) toolBlocks.get(data.index).args += String(d.partial_json || '');
       } else if (data.type === 'message_delta') {
         if (data.delta && typeof data.delta.stop_reason === 'string') stopReason = data.delta.stop_reason;
+        if (data.usage && typeof data.usage === 'object') {
+          const u = data.usage;
+          const total = (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0);
+          if (total > 0) recordCtxUsage(ctxKey, total, ctxBytes);
+        }
         if (safeguards) {
           const entries = [...toolBlocks.entries()].sort((a, b) => a[0] - b[0]);
           const toolUses = entries.map(([, e]) => {
@@ -1384,6 +2155,7 @@ async function handleAnthropic({ res, providerId, provider, routeId, upstreamMod
   try {
     if (upstream.body) {
       for await (const chunk of upstream.body) {
+        if (clientGone) break;
         buf += decoder.decode(chunk, { stream: true });
         let sep;
         while ((sep = buf.search(/\r?\n\r?\n/)) !== -1) {
@@ -1394,12 +2166,15 @@ async function handleAnthropic({ res, providerId, provider, routeId, upstreamMod
         }
       }
     }
-    buf += decoder.decode();
-    if (buf.trim()) await handleEvent(buf);
+    if (!clientGone) {
+      buf += decoder.decode();
+      if (buf.trim()) await handleEvent(buf);
+    }
   } catch (e) {
-    log('ERR', short(e, 300), 'provider=' + providerId, 'stream');
+    if (!clientGone) log('ERR', short(e, 300), 'provider=' + providerId, 'stream');
   }
   try { res.end(); } catch {}
+  if (clientGone) { log('CLIENT-ABORT', 'provider=' + providerId, 'stream'); return { ok: false }; }
   log('DONE', upstream.status, 'provider=' + providerId);
   return { ok: true };
 }
@@ -1748,6 +2523,7 @@ async function handle(req, res) {
       const maxCtx = r.contexts.length ? r.contexts[r.contexts.length - 1] : undefined;
       const family = tierOfRoute(cfg, r.id);
       const maxEffort = r.maxEffort || (r.efforts.length ? r.efforts[r.efforts.length - 1] : undefined);
+      const caps = routeCapabilities(r, p);
       return {
         id: r.id, type: 'model', display_name: displayName,
         ...(r.description && { description: r.description }),
@@ -1760,6 +2536,7 @@ async function handle(req, res) {
         ...(r.behavesAs && { behaves_as: r.behavesAs }),
         ...(r.notClaude === true && { not_claude: true }),
         ...(r.contexts.length && { context_sizes: r.contexts }),
+        vision: caps.vision, documents: caps.documents, audio: caps.audio, video: caps.video,
       };
     });
     log('MODELS', 'served', 'n=' + data.length, 'roles=' + Object.entries(roleInfo.defaults).map(([t, id]) => t + ':' + id + (roleInfo.available[t] ? '' : '(unavailable)')).join(','));
@@ -1769,8 +2546,7 @@ async function handle(req, res) {
   // Anthropic answers { input_tokens }; estimate locally from the payload size and answer immediately.
   if (req.method === 'POST' && /\/v1\/messages\/count_tokens\b/.test(url.pathname)) {
     let cj = null; try { cj = JSON.parse(body || '{}'); } catch {}
-    const text = JSON.stringify(cj || body || '');
-    const inputTokens = Math.max(1, Math.ceil(text.length / 4));
+    const inputTokens = estimateAnthropicTokens(cj || {});
     log('COUNT_TOKENS', 'len=' + body.length, 'est=' + inputTokens, 'model=' + ((cj && cj.model) || '?'));
     return json(res, 200, { input_tokens: inputTokens });
   }
@@ -1892,6 +2668,32 @@ async function handle(req, res) {
     }
     log('ROUTE', 'provider=' + providerId, 'proto=' + provider.protocol, 'model=' + (reqModel || '?') + '->' + upstreamModel, 'route=' + routeId + (fallback ? ' fallback=default' : ''), 'geo=' + (blocked.length ? 'check[' + blocked.join(',') + ']' : 'skip'));
 
+    // Input capability gate: reject unsupported media locally with a clear error instead of a cryptic upstream 503.
+    {
+      const caps = routeCapabilities(route, provider);
+      const needKinds = mediaNeedsInBody(jsonBody);
+      const capKeyOf = { image: 'vision', document: 'documents', audio: 'audio', video: 'video' };
+      for (const kind of needKinds) {
+        const capKey = capKeyOf[kind];
+        if (capKey && caps[capKey] !== true) {
+          log('CAP-REJECT', 'model=' + (reqModel || '?') + '->' + routeId, 'provider=' + providerId, 'needs=' + kind, capKey + '=false');
+          return json(res, 400, errBody('invalid_request_error', 'model "' + (reqModel || upstreamModel) + '" does not support ' + kind + ' input (provider "' + providerId + '" sets ' + capKey + ': false in gateway/providers.json)'));
+        }
+      }
+    }
+
+    // Codex-like resize: shrink inline images with a side > 2048 px before any send/trim step.
+    if (jsonBody) {
+      const rz = await resizeAnthropicImages(jsonBody);
+      if (rz) log('IMG-RESIZE', 'provider=' + providerId, 'model=' + (reqModel || '?'), 'images=' + rz.total, 'resized=' + rz.resized + (rz.cached ? '(' + rz.cached + ' cached)' : ''), 'failed=' + rz.failures, 'bytes=' + rz.bytesBefore + '->' + rz.bytesAfter);
+    }
+    // Trim old inline images before stateless upstream calls; stateful Responses WebSocket sessions keep full history.
+    const keepFullForWs = provider.protocol === 'responses' && responsesWsEligible(provider, cacheKeySeed) && jsonBody && jsonBody.stream === true;
+    if (jsonBody && !keepFullForWs) {
+      const tr = trimAnthropicImages(jsonBody);
+      if (tr) log('IMG-TRIM', 'provider=' + providerId, 'model=' + (reqModel || '?'), 'total=' + tr.total, 'kept=' + tr.kept, 'dropped=' + tr.dropped, 'bytes=' + tr.bytesBefore + '->' + tr.bytesAfter);
+    }
+
     // GEO GUARD runs before key check / upstream call: blocked or unverifiable region never reaches the provider.
     const geo = await geoDecision(cfg, providerId, provider, { reqModel, upstreamModel, routeId, fallback });
     if (!geo.allowed) {
@@ -1899,9 +2701,9 @@ async function handle(req, res) {
       return json(res, geo.status, errBody(geo.type, geo.message));
     }
     const dispatch = (a, roleRetry) => {
-      if (a.provider.protocol === 'openai') return handleOpenAI({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards });
+      if (a.provider.protocol === 'openai') return handleOpenAI({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards, sessionId: cacheKeySeed });
       if (a.provider.protocol === 'responses') return handleResponses({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards, promptCacheKey, sessionId: cacheKeySeed });
-      return handleAnthropic({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, body, originalEffort, reqHeaders: req.headers, roleRetry, safeguards });
+      return handleAnthropic({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, body, originalEffort, reqHeaders: req.headers, roleRetry, safeguards, sessionId: cacheKeySeed });
     };
     const active = { routeId, route, providerId, provider, upstreamModel };
     let outcome = await dispatch(active, !!roleFallback);

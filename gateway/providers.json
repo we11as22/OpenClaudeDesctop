@@ -25,7 +25,8 @@
       "protocol": "openai",
       "apiKeyEnv": "ALFA_API_KEY",
       "blockedCountries": [],
-      "keyOptional": true
+      "keyOptional": true,
+      "documents": false
     },
     "grok": {
       "displayName": "Grok (xAI)",
@@ -39,7 +40,9 @@
         "KP",
         "SY",
         "CU"
-      ]
+      ],
+      "zstdRequest": true,
+      "documents": false
     },
     "openai-plan": {
       "displayName": "OpenAI (ChatGPT plan)",

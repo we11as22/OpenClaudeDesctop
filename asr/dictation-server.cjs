@@ -12,11 +12,13 @@
 //     SFSpeechRecognizer with requiresOnDeviceRecognition = true. No network involved.
 
 const path = require('path');
+const fs = require('fs');
 const { spawn } = require('child_process');
 
 function startDictationServer(opts) {
   const { WebSocketServer, port, host = '127.0.0.1', helperPath, log } = opts;
-  const LOG = (...a) => { try { if (log) log('[asr]', ...a); } catch (_) {} };
+  const LOG_FILE = String(process.env.CLAUDE_LOCAL_ASR_LOG_FILE || '').trim();
+  const LOG = (...a) => { try { if (log) log('[asr]', ...a); } catch (_) {} if (LOG_FILE) { try { fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' [asr] ' + a.join(' ') + '\n'); } catch (_) {} } };
 
   const wss = new WebSocketServer({
     host,
@@ -59,38 +61,91 @@ function startDictationServer(opts) {
 
     // On-device SFSpeechRecognizer does not emit a final/error at a pause: it silently
     // restarts its hypothesis and starts sending partials for the new phrase. Detect that
-    // restart and settle the previous phrase instead of overwriting (and losing) it.
+    // restart and settle the previous phrase instead of overwriting (and losing) it — but
+    // only after a real pause with unrelated wording: a mid-utterance hypothesis revision
+    // (same words, slightly changed prefix) must replace the interim, never commit it.
     const normText = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const tokensOf = (s) => normText(s).split(' ').filter(Boolean);
     const commonPrefixLen = (a, b) => {
       const n = Math.min(a.length, b.length);
       let i = 0;
       while (i < n && a[i] === b[i]) i++;
       return i;
     };
-    const isContinuation = (prev, next) => {
-      const a = normText(prev), b = normText(next);
-      if (!a) return true;
-      if (!b) return false;
-      if (b.indexOf(a) === 0) return true;                 // grew
-      if (a.indexOf(b) === 0) return b.length >= a.length * 0.6; // trailing retraction
-      return commonPrefixLen(a, b) >= Math.min(a.length, b.length) * 0.6; // revision, same start
+    const tokensOfLower = (s) => tokensOf(s);
+    const lcsLen = (ta, tb) => {
+      const n = ta.length, m = tb.length;
+      if (!n || !m) return 0;
+      const prev = new Array(m + 1).fill(0);
+      for (let i = 1; i <= n; i++) {
+        let diag = 0;
+        for (let j = 1; j <= m; j++) {
+          const tmp = prev[j];
+          prev[j] = ta[i - 1] === tb[j - 1] ? diag + 1 : Math.max(prev[j], prev[j - 1]);
+          diag = tmp;
+        }
+      }
+      return prev[m];
     };
-    const isSegmentRestart = (prev, next, gapMs) => {
-      if (!prev.trim() || !next.trim()) return false;
-      if (isContinuation(prev, next)) return false;
+    const commonLeadingTokens = (ta, tb) => {
+      const n = Math.min(ta.length, tb.length);
+      let i = 0;
+      while (i < n && ta[i] === tb[i]) i++;
+      return i;
+    };
+    // A fragment worth preserving as its own committed segment even if the next hypothesis is unrelated.
+    const substantial = (s) => { const t = tokensOf(s); return t.length >= 2 || normText(s).length >= 8; };
+    // Same-utterance revision/growth: prefix relation, growth that still covers all previously heard words,
+    // or a short-gap revision that keeps the wording order and a shared start. Anything else is a new utterance
+    // and the previous hypothesis is committed first — never silently overwritten.
+    const sameUtterance = (prev, next, gapMs) => {
       const a = normText(prev), b = normText(next);
-      const cp = commonPrefixLen(a, b);
-      // clearly a different, shorter phrase (new utterance after a pause)
-      if (b.length / Math.max(1, a.length) < 0.65 && cp < b.length * 0.6) return true;
-      // a pause happened and the new text does not continue the old one
-      if (gapMs >= 800 && cp < Math.min(a.length, b.length) * 0.5) return true;
+      if (!a || !b) return false;
+      if (b.indexOf(a) === 0 || a.indexOf(b) === 0) return true;
+      const ta = tokensOfLower(prev), tb = tokensOfLower(next);
+      if (!ta.length || !tb.length) return false;
+      const lcs = lcsLen(ta, tb);
+      if (ta.length < tb.length && lcs === ta.length) return true;       // expanded revision covering old words
+      const minLen = Math.min(ta.length, tb.length);
+      const leading = commonLeadingTokens(ta, tb);
+      if (lcs / minLen >= 0.6 && leading >= Math.max(1, Math.ceil(minLen * 0.4))) return true;
+      if (gapMs < 700 && lcs / minLen >= 0.75) return true;
       return false;
     };
+    // Safety net: if the recognizer replays the wording already committed moments ago
+    // (segment revision), strip the duplicated leading words instead of inserting them again.
+    let lastCommitted = '';
+    let lastCommittedAt = 0;
+    const stripCommittedPrefix = (text) => {
+      if (!lastCommitted || Date.now() - lastCommittedAt > 5000) return { text, trimmed: false };
+      const want = tokensOf(lastCommitted).length;
+      if (want < 4) return { text, trimmed: false };
+      const prev = normText(lastCommitted), cur = normText(text);
+      if (cur === prev) return { text: '', trimmed: true };
+      if (!cur.startsWith(prev + ' ')) return { text, trimmed: false };
+      const re = /\S+/g;
+      let m, seen = 0, cut = -1;
+      while ((m = re.exec(text))) {
+        if (seen === want) { cut = m.index; break; }
+        seen++;
+      }
+      if (cut < 0) return { text: '', trimmed: true };
+      return { text: text.slice(cut).replace(/^[\s,.;:!?—-]+/, ''), trimmed: true };
+    };
     const commitSegment = (text, label) => {
-      if (!text || !text.trim()) return;
-      sendJson({ type: 'TranscriptText', data: text });
+      let out = String(text || '').trim();
+      if (!out) return;
+      const stripped = stripCommittedPrefix(out);
+      if (stripped.trimmed) {
+        LOG('dedupe stripped repeated prefix', JSON.stringify(out.slice(0, 60)));
+        out = stripped.text.trim();
+        if (!out) return;
+      }
+      lastCommitted = out;
+      lastCommittedAt = Date.now();
+      sendJson({ type: 'TranscriptText', data: out });
       sendJson({ type: 'TranscriptEndpoint' });
-      LOG(label || 'final segment', el(), JSON.stringify(text.slice(0, 80)));
+      LOG(label || 'final segment', el(), JSON.stringify(out.slice(0, 80)));
     };
 
     const endSession = () => {
@@ -129,11 +184,26 @@ function startDictationServer(opts) {
           const now = Date.now();
           const gapMs = lastPartialAt ? now - lastPartialAt : 0;
           let restart = false;
-          if (prev.trim() && isSegmentRestart(prev, msg.text, gapMs)) {
-            // New utterance after a pause: settle the previous phrase before showing the new one.
-            restart = true;
-            commitSegment(prev, 'final segment (segment restart)');
-            lastInterim = '';
+          if (prev.trim()) {
+            const prevNorm = normText(prev), nextNorm = normText(msg.text);
+            const prevTok = tokensOf(prev), nextTok = tokensOf(msg.text);
+            const temporaryShrink = nextNorm && prevNorm.indexOf(nextNorm) === 0 && nextNorm.length < prevNorm.length * 0.85
+              && prevTok.length > Math.max(1, nextTok.length) && substantial(prev);
+            if (temporaryShrink && gapMs < 1500) {
+              // Recognizer briefly retracted its hypothesis: keep the fuller preview instead of losing words.
+              LOG('partial shrink ignored', el(), gapMs + 'ms', JSON.stringify(msg.text.slice(0, 80)));
+              return;
+            }
+            if (!sameUtterance(prev, msg.text, gapMs)) {
+              const shouldCommit = gapMs >= 600 || substantial(prev);
+              if (shouldCommit) {
+                restart = true;
+                commitSegment(prev, 'final segment (new utterance after ' + gapMs + 'ms)');
+                lastInterim = '';
+              } else {
+                LOG('partial short unstable replaced', el(), gapMs + 'ms', JSON.stringify(prev.slice(0, 40)), '->', JSON.stringify(msg.text.slice(0, 40)));
+              }
+            }
           }
           lastInterim = msg.text;
           lastPartialAt = now;
@@ -143,21 +213,27 @@ function startDictationServer(opts) {
           sendJson({ type: 'TranscriptInterim', data: msg.text });
         }
       } else if (msg.type === 'final') {
-        let text = typeof msg.text === 'string' ? msg.text : '';
-        let recovered = false;
+        const text = typeof msg.text === 'string' ? msg.text : '';
         const prev = lastInterim;
+        lastInterim = '';
+        const gapMs = lastPartialAt ? Date.now() - lastPartialAt : 0;
         if (!text.trim() && prev.trim()) {
           // A pause can make the on-device recognizer finish the segment with empty text;
           // commit the last interim so words spoken before the pause are not lost.
-          text = prev;
-          recovered = true;
-        } else if (prev.trim() && text.trim() && isSegmentRestart(prev, text, lastPartialAt ? Date.now() - lastPartialAt : 0)) {
-          // The final belongs to a new utterance than the last interim: settle the old one first.
-          commitSegment(prev, 'final segment (segment restart at final)');
-        }
-        lastInterim = '';
-        if (text.trim()) {
-          commitSegment(text, recovered ? 'final segment (recovered from interim)' : 'final segment');
+          commitSegment(prev, 'final segment (recovered from interim)');
+        } else if (prev.trim() && text.trim() && !sameUtterance(prev, text, gapMs)) {
+          // The final belongs to a different phrase than the last interim: keep both.
+          if (substantial(prev)) commitSegment(prev, 'final segment (previous utterance)');
+          commitSegment(text, 'final segment');
+        } else if (text.trim()) {
+          const pn = normText(prev), tn = normText(text);
+          const prevTok = tokensOf(prev), textTok = tokensOf(text);
+          if (prev.trim() && pn.indexOf(tn) === 0 && textTok.length < prevTok.length * 0.6 && substantial(prev)) {
+            // A short prefix of the already-heard wording: keep the fuller interim.
+            commitSegment(prev, 'final segment (kept fuller interim over short final)');
+          } else {
+            commitSegment(text, 'final segment');
+          }
         }
       } else if (msg.type === 'error') {
         if (msg.recoverable === true) {
