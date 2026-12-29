@@ -985,7 +985,11 @@ function anthropicToResponses(body, upstreamModel, allowedEfforts, opts = {}) {
   return out;
 }
 
-async function handleResponses({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null, promptCacheKey = '' }) {
+// Sticky routing tokens returned by the OpenAI Responses endpoint (x-codex-turn-state), replayed on the
+// next request of the same conversation — the mechanism official Codex CLI uses for cache affinity.
+const oaiTurnStateBySession = new Map();
+
+async function handleResponses({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null, promptCacheKey = '', sessionId = '' }) {
   if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=responses'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
   // OAuth access token (SiWC). getAccessToken refreshes lazily ONLY here, inside a user-triggered request;
   // the geo guard in the main handler has already run before dispatch().
@@ -1000,6 +1004,15 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
   const rReq = anthropicToResponses(jsonBody, upstreamModel, routeEfforts, { promptCacheKey });
   const clientStream = !!jsonBody.stream;
   const headers = { 'content-type': 'application/json', accept: 'text/event-stream', authorization: 'Bearer ' + accessToken };
+  // ChatGPT derives cache affinity from the Responses session-id header (see openai/codex ModelClient::responses_session_id);
+  // official Codex CLI sends session-id/thread-id and replays the x-codex-turn-state token returned by the server.
+  // Same stable per-conversation value as prompt_cache_key so related requests route to the same cache machine.
+  if (sessionId) {
+    headers['session-id'] = sessionId;
+    headers['thread-id'] = sessionId;
+    const ts = oaiTurnStateBySession.get(sessionId);
+    if (ts) headers['x-codex-turn-state'] = ts;
+  }
   let upstream;
   try {
     upstream = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers, body: JSON.stringify(rReq) }, log);
@@ -1013,6 +1026,13 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     return { ok: false };
   }
   log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=responses');
+  if (sessionId) {
+    const ts = upstream.headers.get('x-codex-turn-state');
+    if (ts) {
+      if (oaiTurnStateBySession.size > 500) oaiTurnStateBySession.clear();
+      oaiTurnStateBySession.set(sessionId, ts);
+    }
+  }
   if (!upstream.ok) {
     const errText = await upstream.text().catch(() => '');
     let code = '', msg = '';
@@ -1214,7 +1234,7 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     sseWrite(res, 'message_delta', { type: 'message_delta', delta: deltaOut, usage });
     sseWrite(res, 'message_stop', { type: 'message_stop' });
     res.end();
-    log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stream', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'out=' + outTok, 'tool_use=' + toolEntries.length);
+    log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stream', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'cr=' + cachedTok, 'cw=' + writeTok, 'out=' + outTok, 'tool_use=' + toolEntries.length);
     return { ok: true };
   }
 
@@ -1229,7 +1249,7 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     out.safeguard_results = await buildSafeguardResults(safeguards, toolUses, jsonBody && jsonBody.messages, {});
   }
   json(res, 200, out);
-  log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'out=' + outTok, 'tool_use=' + toolEntries.length);
+  log('DONE', 200, 'provider=' + providerId, 'proto=responses', 'stop=' + stopReason, 'in=' + usage.input_tokens, 'cr=' + cachedTok, 'cw=' + writeTok, 'out=' + outTok, 'tool_use=' + toolEntries.length);
   return { ok: true };
 }
 
@@ -1683,8 +1703,12 @@ async function handleGuardClassifier({ res, jsonBody, reqModel, sysText }) {
 // ---------- HTTP ----------
 async function handle(req, res) {
   const url = new URL(req.url, 'http://127.0.0.1');
-  let body = '';
-  try { for await (const chunk of req) body += chunk; } catch { try { res.destroy(); } catch {} return; }
+  // Collect raw chunks and decode UTF-8 ONCE: string += chunk decodes each Buffer separately, splitting
+  // multi-byte characters (Cyrillic/CJK/emoji) at chunk boundaries into U+FFFD. That corrupts the prompt text
+  // and changes previously-seen history items between requests, breaking the OpenAI prompt-cache prefix.
+  const bodyChunks = [];
+  try { for await (const chunk of req) bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); } catch { try { res.destroy(); } catch {} return; }
+  const body = Buffer.concat(bodyChunks).toString('utf8');
 
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' }); return res.end(); }
   // Plain health endpoint: the Cowork guest probes GET / (and tools may hit /health) to decide the API is reachable.
@@ -1856,7 +1880,7 @@ async function handle(req, res) {
     }
     const dispatch = (a, roleRetry) => {
       if (a.provider.protocol === 'openai') return handleOpenAI({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards });
-      if (a.provider.protocol === 'responses') return handleResponses({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards, promptCacheKey });
+      if (a.provider.protocol === 'responses') return handleResponses({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards, promptCacheKey, sessionId: cacheKeySeed });
       return handleAnthropic({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, body, originalEffort, reqHeaders: req.headers, roleRetry, safeguards });
     };
     const active = { routeId, route, providerId, provider, upstreamModel };
