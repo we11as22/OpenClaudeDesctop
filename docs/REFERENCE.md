@@ -33,6 +33,7 @@ detailed tables, provider/gateway notes, patch list, feature notes and troublesh
 | `disableNonessentialTelemetry`, `disableEssentialTelemetry`, `disableNonessentialServices` | `true` | telemetry/services off |
 | `dictationEnabled` | `true` | Dictate button (served by local `asr/`) |
 | `builtinBrowserEnabled`, `builtinBrowserDefaultDomainPolicy` | `true` / `"allow"` | built-in browser on; guard still denies Anthropic/telemetry hosts |
+| `allowedEgressHosts` | `["*"]` | tool egress for the Code Bash sandbox (and built-in browser/preview). Absent → fail-closed `[]`: Bash sandbox blocks all network (ssh/scp/curl/git). A narrow list also limits browser/preview egress to those hosts. Desktop remote SSH sessions stay off (`sshHostAllowlist` unset) |
 | `allowedPluginMarketplaces` | `[{source:"github", repo:"anthropics/claude-plugins-official"}]` | plugin marketplace (network-dependent) |
 | `userPluginMarketplacesEnabled` | `true` | user marketplaces |
 | `managedMcpServers` | `[{name:"localsearch", transport:"stdio", command:"node", args:["<REPO>/search/search-mcp.mjs"]}]` | local `web_search`/`fetch_url` MCP |
@@ -155,7 +156,14 @@ node gateway/server.mjs                        # listens on 127.0.0.1:27183
 ```json
 {
   "geo": {
-    "endpoint": "https://ipinfo.io/json",
+    "endpoint": "https://api.country.is/",
+    "endpoints": [
+      "https://api.country.is/",
+      "https://ipwho.is/",
+      "https://get.geojs.io/v1/ip/geo.json",
+      "https://ident.me/json",
+      "https://ipinfo.io/json"
+    ],
     "cacheTtlSec": 300,
     "timeoutMs": 6000
   },
@@ -294,7 +302,8 @@ node gateway/server.mjs                        # listens on 127.0.0.1:27183
 - **Endpoints**: `POST /v1/messages` (JSON or SSE; only `model` is rewritten to `upstreamModel`; `anthropic-beta`/`anthropic-version` forwarded except the safeguards beta, which the gateway answers locally) and `GET /v1/models` (routes as models).
 - **Server-side auto-mode safeguards**: on requests with top-level `safeguards: [{type:"dangerous_tool_use", classifier_context:{…}}]` the gateway strips the field before the upstream, has the haiku-role model (`roles.tiers.haiku`, currently Muse) judge every returned `tool_use`, and returns `safeguard_results` (`status.tool_uses[id] = {"type":"evaluated","outcome":"not_flagged"|"flagged","explanation"?}` or `{"type":"unavailable","reason":"timeout"|"error"|"truncated"}` / `{"type":"unsupported"}`) at the top level (non-stream) or inside `message_delta.delta` (stream) with unchanged `tool_use` ids. Logs: `SAFEGUARDS-REQ dangerous_tool_use`, `SAFEGUARDS tools=N flagged=K unavail=U judge=… ms=…`.
 - **Inbound auth**: the gateway does not validate `Authorization`; the managed key only has to be non-empty (placeholder `YOUR_LOCAL_GATEWAY_KEY` is fine). The gateway listens on `127.0.0.1` only.
-- **Geo guard**: for providers with `blockedCountries`, the exit IP country is resolved via `geo.endpoint` before the upstream call; blocked → HTTP 403, geo lookup failure → HTTP 503 (fail-closed). Testing: `GEO_GUARD_MOCK_COUNTRY=DE`, or `GEO_GUARD_DISABLED=1` to bypass.
+- **Geo guard** (`gateway/geo-guard.mjs`, shared with `openai-plan-auth.mjs`): for providers with `blockedCountries`, the exit IP country is taken from a TTL cache (`geo.cacheTtlSec`, one `{ip,country,ts,endpoint}` entry) or, on a miss, fetched from `geo.endpoint` / `geo.endpoints` (round-robin start index per lookup, fallback on error/429, single-flight for parallel requests) and cached; blocked → HTTP 403, geo lookup failure → HTTP 503 (fail-closed). The gateway does not check routes — egress is restricted to `utun*` by the system firewall (§3.2). Logs: `GEO-OK … ep=<host> src=cache|endpoint cached=true|false`, `GEO-BLOCK`, `GEO-FAIL`. Testing: `GEO_GUARD_MOCK_COUNTRY=DE`, or `GEO_GUARD_DISABLED=1` to bypass.
+- **Retries**: transient upstream connection failures (fetch rejects before response headers, e.g. `fetch failed`) are retried up to 2 times with exponential backoff (400 ms, 800 ms) and logged `UP-RETRY <provider>/<endpoint> attempt=N <err>`; timeouts/aborts are not retried.
 - **Env**: `PORT` (27183), `GATEWAY_LOG` (`gateway/gateway.log`), `KEYS_FILE`, `PROVIDERS_FILE`, `MINIMAX_ANTHROPIC_BASE`, `MINIMAX_MODEL` (override MiniMax base/model), `GATEWAY_PUBLIC_DNS_HOSTS` / `GATEWAY_DNS_PINS` / `GATEWAY_DNS_FALLBACK_IPS` (DNS override for broken ISP resolvers).
 
 Smoke test: `curl -s http://127.0.0.1:27183/v1/models` → `{"data":[{"id":"deepseek-flash",…}, {"id":"minimax-m4",…}, {"id":"muse-glimmer-1.5-fp8",…}, {"id":"grok-4.7",…}]}`.
@@ -312,16 +321,17 @@ node gateway/openai-plan-auth.mjs logout    # revoke refresh token and clear tok
 
 - Credentials live in `gateway/openai-plan-auth.json` (0600, gitignored). Never commit or log them. Tokens are refreshed lazily **only inside a user-triggered model request** when the access token has expired; nothing in the gateway contacts OpenAI at startup, on a timer, or during model discovery (`/v1/models` is served from `providers.json`).
 - Models: `gpt-6.3-astra` (opus), `gpt-6.2-sol` (opus), `gpt-6.1-terra` (sonnet; hidden alias `gpt-6.1-tera`), 1M context, native reasoning levels `low`/`medium`/`high`/`xhigh`/`max` (the reasoning summary is surfaced as a thinking block).
-- Region guard: `openai-plan` carries `blockedCountries` like Grok (`RU,BY,IR,KP,SY,CU`). `geo.cacheTtlSec` is `0`, so every request re-checks the exit country (ipinfo) and fails closed when the check is unavailable; the auth CLI performs the same check before opening the authorize URL and before every OpenAI/auth request (authorize, discovery/JWKS, token exchange, refresh, models, logout). With a blocked region nothing is sent to OpenAI and the browser is not opened.
+- Region guard: `openai-plan` carries `blockedCountries` like Grok (`RU,BY,IR,KP,SY,CU`). The exit country is cached for `geo.cacheTtlSec` (300 s) in the shared `geo-guard.mjs` cache (cache hit = no network lookup; expired cache = one round-robin lookup, all endpoints failing = fail-closed); the auth CLI performs the same check before opening the authorize URL and before every OpenAI/auth request (authorize, discovery/JWKS, token exchange, refresh, models, logout). With a blocked region nothing is sent to OpenAI and the browser is not opened.
 - SiWC preview limitations: `store:false` + `stream:true` on every request, no `temperature`/`top_p`/`max_output_tokens`/`metadata` etc.; tools are sent as an `additional_tools` input item; hosted tools (file search, computer use, hosted MCP, tool_search) are unavailable. See https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+- **Prompt caching** (GPT-6.2+/6.3 Astra/Sol): a top-level `instructions` field is not cached — it is rendered after `input` and billed uncached on every request. `anthropicToResponses` therefore puts the Anthropic `system` text into the `input` as the leading `developer` message (`{role:"developer", content:[{type:"input_text", text}]}`) and sets `prompt_cache_key` = first 32 hex chars of `sha256(x-claude-code-session-id)` (or `session-id + ":" + x-claude-code-agent-id`), i.e. a stable per-conversation key like the official Codex CLI's conversation id. `prompt_cache_options` / `prompt_cache_breakpoint` are not sent: the ChatGPT plan rejects them with `400 invalid_parameter … not supported on this model`. Usage mapping: `input_tokens_details.cached_tokens` → `cache_read_input_tokens`, `input_tokens_details.cache_write_tokens` → `cache_creation_input_tokens`, `input_tokens` = total − cached − cache write. Observed on the plan over stateless HTTP: Sol caches reliably after this change (~428k of ~430k tokens read), Astra returns 0 cached tokens even in a long single chat and also with the old `instructions` format; caching also needs pauses between requests (bursts > ~15 req/min miss) and the same conversation id.
+- **Tool schemas**: every tool in the `additional_tools` item is sent with `strict: false`. The Responses API defaults tools to strict-mode normalization, whose schema validator rejects regex lookarounds in `pattern` (`400 invalid_json_schema … lookarounds not supported yet` — hit by plugin tools such as Rea's URL patterns). `strict:false` keeps the caller's JSON Schema as-is (best-effort function calling, like Chat Completions) and such tools pass unchanged; do not strip `pattern` at the gateway.
 - The gateway always talks only to `https://api.openai.com/v1/responses` (never `chatgpt.com/backend-api`), as the SiWC docs require.
-- Every OpenAI request (Responses, token exchange, refresh, OIDC discovery/JWKS, models list, logout revocation) goes through one guarded fetch: HTTPS-only, host allowlist (`api.openai.com`, `auth.openai.com`), no redirect following, and a fresh fail-closed region check immediately before the request (no cache). Any provider whose baseUrl points at an OpenAI/ChatGPT host gets the same default `blockedCountries` automatically, and the haiku judge path is region-checked too. A dropped VPN therefore makes the very next request fail locally instead of reaching OpenAI; keep the VPN on while the browser consent page is open (browser traffic itself is outside the gateway).
+- Every OpenAI request (Responses, token exchange, refresh, OIDC discovery/JWKS, models list, logout revocation) goes through one guarded fetch: HTTPS-only, host allowlist (`api.openai.com`, `auth.openai.com`), no redirect following, and a fail-closed region check immediately before the request (TTL cache in `geo-guard.mjs`). Any provider whose baseUrl points at an OpenAI/ChatGPT host gets the same default `blockedCountries` automatically, and the haiku judge path is region-checked too. A dropped VPN therefore makes the very next request fail locally instead of reaching OpenAI; keep the VPN on while the browser consent page is open (browser traffic itself is outside the gateway).
 
-### 3.2 Firewall + route consistency for OpenAI/Grok
+### 3.2 Firewall for OpenAI/Grok
 
 - System firewall: macOS pf anchor oap/ai-block (installed by guard/firewall-ai-block-install.sh as root) resolves api.openai.com, auth.openai.com, api.grok.com and api.x.ai to Cloudflare IPv4 addresses (only Cloudflare ranges accepted, so poisoned DNS is ignored; table entries are unioned and never dropped), allows outbound traffic to those IPs only on utun* VPN interfaces, and blocks direct egress on any other interface (Wi-Fi/Ethernet/other). A LaunchDaemon (local.oap.ai-firewall, every 60 s) refreshes the anchor with the current utun list and merges new IPs. Other destinations are untouched.
-- Route consistency: before any OpenAI or Grok request (and before opening the authorize URL, token exchange, refresh, models, logout) the route interface for the geo endpoint (ipinfo.io) and for the provider host must both be utunN and must be the same interface; otherwise the request fails closed (403/503) without contacting the provider. This prevents a split-tunnel or a second VPN from making the country check see one exit while the request leaves through another.
-- Two VPNs (personal full-tunnel VPN + corporate VPN routing only internal subnets): public hosts (OpenAI/Grok/ipinfo) stay on the full-tunnel utun; the corporate VPN alone has no default route and cannot carry them on its own.
+- Egress enforcement lives in this firewall (and not in the gateway): OpenAI/xAI destinations only leave via `utun*`, while the gateway itself simply checks the exit country (TTL cache / geo detector). Two VPNs (personal full-tunnel + corporate routing only internal subnets) are both utun interfaces; public hosts stay on the full-tunnel utun because the corporate VPN has no default route.
 
 
 ---
@@ -336,12 +346,12 @@ node gateway/openai-plan-auth.mjs logout    # revoke refresh token and clear tok
 ./guard/run.sh [app args...]
 ```
 
-`run.sh` starts `guard/guard.mjs` on `127.0.0.1:18888` (reuses `guard/guard.pid` when alive), then execs `build/app/Claude.app/Contents/MacOS/Claude` with `--proxy-server=http://127.0.0.1:18888`, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, `NO_PROXY=127.0.0.1,localhost`, `CLAUDE_LOCAL_USERDATA=build/ud`, `--enable-logging=stderr`; app stderr appends to `build/m1.log`. `APP=` overrides the binary path.
+`run.sh` starts `guard/guard.mjs` on `127.0.0.1:18888` (reuses `guard/guard.pid` when alive), then execs `build/app/Claude.app/Contents/MacOS/Claude` with `--proxy-server=http://127.0.0.1:18888`, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, `NO_PROXY=127.0.0.1,localhost,.alfaintra.net,.alfabank.ru`, `--proxy-bypass-list=*.alfaintra.net;alfaintra.net;*.alfabank.ru;alfabank.ru;127.0.0.1;localhost;[::1]`, `CLAUDE_LOCAL_USERDATA=build/ud`, `--enable-logging=stderr`; app stderr appends to `build/m1.log`. `APP=` overrides the binary path.
 
 - **Default policy** (`GUARD_MODE=allow-with-denylist`): everything allowed except the built-in deny list — Anthropic (`anthropic.com`, `*.anthropic.com`, `claude.ai`, `*.claude.ai`, `claude.com`, `*.claude.com`, `releases.claude.com`, `downloads.claude.ai`, `config.claude.com`), telemetry (`sentry.io`, `datadoghq.com`, `datadoghq.eu`, `statsig.com`, `statsigapi.net`, `featuregates.org`, `featureassets.org`, `growthbook.io` and subdomains) and `storage.googleapis.com`. Override with `GUARD_DENY="host,*.wildcard,host:port"`.
 - **Strict mode**: `GUARD_MODE=allowlist GUARD_ALLOW="127.0.0.1,localhost,..." ./guard/run.sh` denies everything not listed.
 - Blocked requests get HTTP 403 (CONNECT: 403 then close) and a line in `guard/guard.log`: `<ISO time> <method> <host:port> allowed|denied`. Guard stdout/stderr → `guard/guard.out`.
-- Loopback (gateway, search, dictation) is never proxied (`NO_PROXY`). Stop the guard with `kill "$(cat guard/guard.pid)"`; restart it after changing the policy (a live guard is reused).
+- Loopback (gateway, search, dictation) is never proxied (`NO_PROXY`). Internal corporate domains (`*.alfaintra.net`, `*.alfabank.ru`) also bypass the guard proxy via `NO_PROXY` + `--proxy-bypass-list`: the built-in browser must reach them directly, otherwise Chromium's private-document check sees the proxy's 127.0.0.1 peer and blocks their subresources (`Blocked subresource to private-resolving host`). Stop the guard with `kill "$(cat guard/guard.pid)"`; restart it after changing the policy (a live guard is reused).
 - The profile (`build/ud`) is isolated from a real `~/Library/Application Support/Claude`.
 
 ### 4.1 Dock launcher (`guard/launch-app.sh` + `guard/launcher.c`)
@@ -422,6 +432,19 @@ Quick test: `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","param
 
 ---
 
+
+## GitHub MCP (read-only, token-efficient)
+
+`github/github-mcp.mjs` is a stdlib stdio MCP server with 10 read-only tools: repository search and
+metadata, recursive tree listing (path-filtered, capped), line-range file reads, authenticated code
+search, commits, issues and pull requests. Output is compact and capped (`start_line`/`end_line`,
+`limit`, char caps) so reading big repositories stays cheap. Token resolution: `GITHUB_TOKEN` /
+`GH_TOKEN`, `github/token.txt` (gitignored), or `gh auth token` from the GitHub CLI keyring; it is
+never logged or echoed. Add it through the profile's `claude_desktop_config.json`
+`mcpServers.github = {command, args}` (user-level stdio servers work in 3p mode and need no app
+re-signing); see [github/README.md](../github/README.md). Add `"env": {"NODE_USE_ENV_PROXY": "1"}` so Node fetch honors the app proxy and requests go
+through the network guard (both hosts allowed) and appear in `guard/guard.log`; otherwise they go
+directly to GitHub over TLS.
 
 # 5. Auto mode and provider-side safeguards
 
@@ -726,7 +749,10 @@ Runtime:
 | Gateway 500 `MINIMAX_API_KEY missing in keys.env` | Create `gateway/keys.env` from `gateway/keys.env.example` and fill in the user's key (or export it in the gateway env). |
 | `ERR fetch failed provider=minimax` / MiniMax timeouts | ISP DNS returns dead `62.115.252.x` for `api.minimax.io`. Gateway pins working Akamai IPs (`GATEWAY_DNS_PINS`) and uses DoH fallback; check `gateway.log` and `curl --resolve api.minimax.io:443:23.3.90.83 https://api.minimax.io/`. |
 | Auto mode shows `Auto mode server: Disabled` or a notice about 16 Feb 2027 | `inferenceGatewayAutoModeServerChecks` is off in the running plist or the gateway returned no usable `safeguard_results` (`unsupported` = no haiku judge route; `unavailable` = classifier timeout/error). Ensure the app was restarted with `managed.plist` containing `true` and `gateway.log` has `SAFEGUARDS tools=…`. |
-| Gateway 403/503 with `GEO-…` logs | Exit country is in `blockedCountries` (403) or `ipinfo.io` is unreachable (503, fail-closed). Use the provider's supported region / adjust `blockedCountries`; `GEO_GUARD_DISABLED=1` only for local testing. |
+| Code Bash cannot ssh/scp ("blocked by sandbox") | Managed `allowedEgressHosts` is absent → fail-closed `[]` → the Code Bash sandbox blocks all network. Set `allowedEgressHosts: ["*"]` (or a host list; note a narrow list also limits built-in browser/preview egress), rebuild/sign/install, restart. |
+| Gateway 403/503 with `GEO-…` logs | Exit country is in `blockedCountries` (403), or every endpoint in `geo.endpoints` failed (503, fail-closed; a single free service returning 429 used to cause this — endpoints now rotate round-robin and fall back, see `ep=` in `GEO-OK`). Use the provider's supported region / adjust `blockedCountries`; `GEO_GUARD_DISABLED=1` only for local testing. |
+| OpenAI Responses `400 invalid_json_schema … lookarounds not supported yet` | A tool `pattern` uses lookarounds or similar regex constructs (e.g. Rea plugin URL patterns). `anthropicToResponses` sends tools with `strict: false` (§3.1); make sure the running `gateway/server.mjs` has that change and restart the gateway. Do not sanitize patterns. |
+| `cache_read_input_tokens` stays 0 on `gpt-6.3-astra` (ChatGPT plan) | Expected over stateless HTTP: Astra does not report cached tokens (also with the old format). `gpt-6.2-sol` caches after the leading-developer-message + `prompt_cache_key` fix (§3.1); needs the same conversation id and pauses between requests (bursts > ~15 req/min miss). |
 | App still asks for an Anthropic login | Managed plist not picked up: check `build/m1.log` for `[bootstrap] managed plist =`; ensure `managed.local.plist` was rendered before `assemble.sh`; or install it at `/Library/Managed Preferences/com.anthropic.claudefordesktop.plist`. |
 | Code session hangs / tries `downloads.claude.ai` | Preseed the Claude Code CLI (§10); the guard blocks Anthropic downloads. |
 | Dictate button missing or helper aborts (TCC SIGABRT) | Rebuild `asr/` (Step 6) and re-run `assemble.sh` so `Resources/asr/{disclaim-spawn,speech-helper,SpeechHelper.app}` exist; confirm `patch-asar.mjs` was applied (CSP + `dictationAvailable`); grant Microphone + Speech Recognition to `SpeechHelper.app`. |

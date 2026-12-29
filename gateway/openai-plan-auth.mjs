@@ -17,7 +17,8 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { execFileSync } from 'node:child_process';
+
+import { detectGeo } from './geo-guard.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 export const AUTH_FILE = process.env.OPENAI_PLAN_AUTH_FILE || path.join(DIR, 'openai-plan-auth.json');
@@ -73,88 +74,44 @@ function recordExpiryMs(rec) {
 const DEFAULT_BLOCKED = ['RU', 'BY', 'IR', 'KP', 'SY', 'CU'];
 
 function gatewayGeoConfig() {
-  let endpoint = 'https://ipinfo.io/json';
-  let timeoutMs = 6000;
+  let geo = {};
   let blocked = DEFAULT_BLOCKED;
   try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(DIR, 'providers.json'), 'utf8'));
-    const g = cfg.geo || {};
-    if (typeof g.endpoint === 'string' && g.endpoint) endpoint = g.endpoint;
-    if (Number.isFinite(Number(g.timeoutMs))) timeoutMs = Math.max(100, Number(g.timeoutMs));
+    const cfg = JSON.parse(fs.readFileSync(process.env.PROVIDERS_FILE || path.join(DIR, 'providers.json'), 'utf8'));
+    if (cfg && cfg.geo && typeof cfg.geo === 'object') geo = cfg.geo;
     const p = cfg.providers && cfg.providers['openai-plan'];
     if (p && Array.isArray(p.blockedCountries)) {
       blocked = p.blockedCountries.map((c) => String(c).trim().toUpperCase()).filter(Boolean);
     }
   } catch {}
-  return { endpoint, timeoutMs, blocked };
-}
-
-
-function routeIface(host) {
-  try {
-    const out = execFileSync('/sbin/route', ['-n', 'get', host], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
-    const m = out.match(/interface:\s*(\S+)/);
-    return m ? m[1] : '';
-  } catch { return ''; }
+  return { geo, blocked };
 }
 
 // Fail-closed region check, run BEFORE any request to auth.openai.com / api.openai.com (and before
-// opening the browser at the authorize URL). No caching: every OpenAI-touching step re-checks the
-// exit country so a dropped VPN cannot leak a single request to OpenAI from a blocked region.
+// opening the browser at the authorize URL). Uses the shared geo-guard TTL cache, so repeated checks
+// within geo.cacheTtlSec cost nothing.
 export async function assertRegionAllowed(logger) {
   const log = typeof logger === 'function' ? logger : (...a) => console.error(...a);
   if (process.env.GEO_GUARD_DISABLED === '1') {
     log('GEO-DISABLED', 'openai-plan region check bypassed by GEO_GUARD_DISABLED=1');
     return;
   }
-  const { endpoint, timeoutMs, blocked } = gatewayGeoConfig();
-  let country = '';
-  let ip = '';
-  const mock = (process.env.GEO_GUARD_MOCK_COUNTRY || '').trim().toUpperCase();
-  if (mock) { country = mock; ip = 'mock'; }
-  else {
-    try {
-      const r = await fetch(endpoint, { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'oap-gateway-geo/1' }, signal: AbortSignal.timeout(timeoutMs) });
-      if (!r.ok) throw new Error('geo endpoint HTTP ' + r.status);
-      const j = await r.json();
-      country = String((j && (j.country || j.country_code || j.countryCode)) || '').trim().toUpperCase();
-      ip = String((j && (j.ip || j.query)) || '').trim();
-    } catch (e) {
-      const msg = 'Region check unavailable (no VPN?) — request to OpenAI blocked';
-      log('GEO-FAIL', msg, 'err=' + (e && e.message ? e.message : e));
-      throw new Error(msg);
-    }
-    if (!/^[A-Z]{2}$/.test(country)) {
-      const msg = 'Region check returned no valid country — request to OpenAI blocked';
-      log('GEO-FAIL', msg);
-      throw new Error(msg);
-    }
+  const { geo, blocked } = gatewayGeoConfig();
+  let g;
+  try {
+    g = await detectGeo(geo);
+  } catch (e) {
+    const msg = 'Region check unavailable (no VPN?) — request to OpenAI blocked';
+    log('GEO-FAIL', msg, 'err=' + (e && e.message ? e.message : e));
+    throw new Error(msg);
   }
-  if (blocked.includes(country)) {
-    log('GEO-BLOCK', 'provider=openai-plan country=' + country + ' ip=' + (ip || '?') + ' blocked=[' + blocked.join(',') + ']');
-    throw new Error('OpenAI (ChatGPT plan) is not available from your region (' + country + ') — enable VPN and retry');
+  let geoEp = '?';
+  try { geoEp = new URL(g.endpoint || geo.endpoint || 'https://ipinfo.io/json').hostname; } catch {}
+  if (blocked.includes(g.country)) {
+    log('GEO-BLOCK', 'provider=openai-plan country=' + g.country + ' ip=' + (g.ip || '?') + ' ep=' + geoEp + ' blocked=[' + blocked.join(',') + ']');
+    throw new Error('OpenAI (ChatGPT plan) is not available from your region (' + g.country + ') — enable VPN and retry');
   }
-  // Geo lookup and OpenAI/auth traffic must use the SAME VPN tunnel (utunN). A split-tunnel or a second
-  // VPN routing only some hosts could make the country check see one exit while the request leaves via another.
-  let geoHost = 'ipinfo.io';
-  try { geoHost = new URL(gatewayGeoConfig().endpoint).hostname; } catch {}
-  const geoIf = routeIface(geoHost);
-  if (!/^utun\d+$/.test(geoIf || '')) {
-    log('ROUTE-BLOCK', 'geo endpoint ' + geoHost + ' route=' + (geoIf || 'none') + ' (not a VPN utun interface)');
-    throw new Error('Refusing OpenAI request: VPN is not the active route (traffic would leave via ' + (geoIf || 'unknown') + ')');
-  }
-  for (const h of ['api.openai.com', 'auth.openai.com']) {
-    const it = routeIface(h);
-    if (!/^utun\d+$/.test(it || '')) {
-      log('ROUTE-BLOCK', h + ' route=' + (it || 'none') + ' (not a VPN utun interface)');
-      throw new Error('Refusing OpenAI request: route to ' + h + ' goes via ' + (it || 'unknown') + ', not a VPN tunnel');
-    }
-    if (it !== geoIf) {
-      log('ROUTE-BLOCK', 'route mismatch geo=' + geoIf + ' ' + h + '=' + it);
-      throw new Error('Refusing OpenAI request: route mismatch — geo check uses ' + geoIf + ', ' + h + ' uses ' + it + ' (disable split-tunnel / second VPN and retry)');
-    }
-  }
-  log('GEO-OK', 'provider=openai-plan country=' + country + ' ip=' + (ip || '?') + ' iface=' + geoIf);
+  log('GEO-OK', 'provider=openai-plan country=' + g.country + ' ip=' + (g.ip || '?') + ' src=' + g.source + ' ep=' + geoEp + ' cached=' + g.cached);
 }
 
 

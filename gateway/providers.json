@@ -1,7 +1,14 @@
 {
   "geo": {
-    "endpoint": "https://ipinfo.io/json",
-    "cacheTtlSec": 0,
+    "endpoint": "https://api.country.is/",
+    "endpoints": [
+      "https://api.country.is/",
+      "https://ipwho.is/",
+      "https://get.geojs.io/v1/ip/geo.json",
+      "https://ident.me/json",
+      "https://ipinfo.io/json"
+    ],
+    "cacheTtlSec": 300,
     "timeoutMs": 6000
   },
   "defaultRoute": "deepseek-flash",

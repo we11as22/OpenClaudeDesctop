@@ -134,8 +134,10 @@ bash scripts/apply-config.sh     # renders build/config/managed.local.json + man
 **Checkpoint**: `plutil -lint build/config/managed.local.plist` OK;
 `build/config/managed.local.json` has `deploymentMode: "3p"`, `inferenceGatewayBaseUrl:
 "http://127.0.0.1:27183"`, `managedMcpServers[0].name: "localsearch"` with the absolute path to
-`search/search-mcp.mjs`. Edit the tracked template `build/config/managed.json` (not `.local`),
-re-run `sync-policy.mjs` (if policy changed) and `apply-config.sh`.
+`search/search-mcp.mjs`. The template sets `allowedEgressHosts: ["*"]` so the Code-session Bash
+sandbox has normal network access (absent → fail-closed, ssh/scp/curl/git blocked). Edit the tracked
+template `build/config/managed.json` (not `.local`), re-run `sync-policy.mjs` (if policy changed) and
+`apply-config.sh`.
 
 ### Step 5 — Local dictation helper (optional; enabled by default)
 
@@ -188,8 +190,8 @@ cp gateway/keys.env.example gateway/keys.env   # gitignored; ask the user for MI
 Anthropic-compatible or `protocol: "openai"`/`"responses"` provider; hot-reloaded on mtime).
 
 Ban-safety guards (only relevant when routing to OpenAI/ChatGPT or xAI/Grok): the gateway enforces
-`blockedCountries` geo checks (403 blocked, 503 fail-closed) plus same-interface route consistency
-for OpenAI/Grok hosts, and the network guard logs every host. The optional pf firewall helper
+`blockedCountries` geo checks (TTL cache / geo detector; 403 blocked, 503 fail-closed), and the
+network guard logs every host. The optional pf firewall helper
 (`sudo bash guard/firewall-ai-block-install.sh`) allows OpenAI/xAI Cloudflare IPs only on `utun*`
 and drops direct egress to them; run it only if the user asks (needs sudo; undo steps are in
 README section 9).

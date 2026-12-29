@@ -33,10 +33,23 @@ try {
   if (!process.env.http_proxy) process.env.http_proxy = guardUrl;
   if (!process.env.https_proxy) process.env.https_proxy = guardUrl;
   if (!process.env.all_proxy) process.env.all_proxy = guardUrl;
-  if (!process.env.NO_PROXY) process.env.NO_PROXY = '127.0.0.1,localhost';
-  if (!process.env.no_proxy) process.env.no_proxy = '127.0.0.1,localhost';
-  if (app && app.commandLine && !process.argv.some((a) => String(a).startsWith('--proxy-server'))) {
-    try { app.commandLine.appendSwitch('proxy-server', guardUrl); } catch {}
+  // Internal corporate hosts (via /etc/resolver) resolve to private IPs. Chromium's built-in
+  // browser only lets a private-resolving page load its CSS/JS when the main document came
+  // straight from that private address; through the local guard proxy the peer is 127.0.0.1
+  // and every subresource is refused ("Blocked subresource to private-resolving host").
+  // Bypass the proxy for those domains (everything else still goes through the guard).
+  const INTERNAL_BYPASS = ['*.alfaintra.net', 'alfaintra.net', '*.alfabank.ru', 'alfabank.ru'];
+  const NO_PROXY_BASE = process.env.NO_PROXY || process.env.no_proxy || '127.0.0.1,localhost';
+  const noProxyMerged = [NO_PROXY_BASE, ...INTERNAL_BYPASS.map((d) => d.replace(/^\*\./, '.'))].join(',');
+  process.env.NO_PROXY = noProxyMerged;
+  process.env.no_proxy = noProxyMerged;
+  if (app && app.commandLine) {
+    if (!process.argv.some((a) => String(a).startsWith('--proxy-server'))) {
+      try { app.commandLine.appendSwitch('proxy-server', guardUrl); } catch {}
+    }
+    if (!process.argv.some((a) => String(a).startsWith('--proxy-bypass-list'))) {
+      try { app.commandLine.appendSwitch('proxy-bypass-list', [...INTERNAL_BYPASS, '127.0.0.1', 'localhost', '[::1]'].join(';')); } catch {}
+    }
   }
 } catch (e) { LOG('defaults init error:', e && e.message); }
 

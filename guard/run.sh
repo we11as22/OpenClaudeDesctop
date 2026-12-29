@@ -64,7 +64,7 @@ fi
 # --- point every proxy variable we know of at the guard ---
 export HTTP_PROXY="$GUARD_URL" HTTPS_PROXY="$GUARD_URL" ALL_PROXY="$GUARD_URL"
 export http_proxy="$GUARD_URL" https_proxy="$GUARD_URL" all_proxy="$GUARD_URL"
-export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+export NO_PROXY="127.0.0.1,localhost,.alfaintra.net,.alfabank.ru" no_proxy="127.0.0.1,localhost,.alfaintra.net,.alfabank.ru"
 
 mkdir -p "$(dirname "$APP_LOG")" 2>/dev/null
 
@@ -88,5 +88,6 @@ fi
 # --- launch the app behind the guard; args are forwarded, stderr is appended to the log ---
 exec "$APP" \
   "--proxy-server=${GUARD_URL}" \
+  "--proxy-bypass-list=*.alfaintra.net;alfaintra.net;*.alfabank.ru;alfabank.ru;127.0.0.1;localhost;[::1]" \
   --enable-logging=stderr \
   "$@" 2>>"$APP_LOG"

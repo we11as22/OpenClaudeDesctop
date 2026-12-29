@@ -80,7 +80,9 @@ PY
 uid="$(id -u)"
 for label in local.oap.claude-env local.oap.claude-gateway local.oap.claude-guard; do
   launchctl bootout "gui/$uid/$label" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$uid" "$AGENTS/$label.plist"
+  sleep 0.5
+  launchctl enable "gui/$uid/$label" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/$uid" "$AGENTS/$label.plist" 2>/dev/null || { sleep 1; launchctl bootstrap "gui/$uid" "$AGENTS/$label.plist" || true; }
 done
 launchctl kickstart -k "gui/$uid/local.oap.claude-gateway" >/dev/null 2>&1 || true
 launchctl kickstart -k "gui/$uid/local.oap.claude-guard" >/dev/null 2>&1 || true

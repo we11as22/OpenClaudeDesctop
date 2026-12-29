@@ -5,9 +5,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dns from 'node:dns';
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { getAccessToken as getOpenAIPlanAccessToken, guardedOpenAIFetch } from './openai-plan-auth.mjs';
+import { detectGeo } from './geo-guard.mjs';
 
 // Some ISPs hand out dead/poisoned A records for Chinese upstreams (e.g. api.minimax.io -> 62.115.252.x on RU ISPs,
 // and even UDP 8.8.8.8/1.1.1.1 may be hijacked). Resolve listed hosts over DNS-over-HTTPS and pick a reachable IPv4 (TCP 443).
@@ -306,90 +308,33 @@ function resolveRoute(cfg, model) {
 }
 
 // ---------- GEO GUARD ----------
-// Exit IP is resolved with the same plain fetch() (same process env / proxy / CA) that upstream calls use.
-// Cache: one entry { ip, country, ts, endpoint } shared by all blocked-list providers; TTL = geo.cacheTtlSec.
-let geoCache = null;
-
-async function detectGeo(cfg) {
-  const mock = (process.env.GEO_GUARD_MOCK_COUNTRY || '').trim().toUpperCase();
-  if (mock) return { ip: 'mock', country: mock, ts: Date.now(), cached: false, source: 'mock' };
-  const g = cfg.geo || {};
-  const ttlMs = Math.max(0, Number(g.cacheTtlSec ?? 300)) * 1000;
-  const endpoint = g.endpoint || 'https://ipinfo.io/json';
-  if (geoCache && geoCache.endpoint === endpoint && Date.now() - geoCache.ts < ttlMs) return { ...geoCache, cached: true, source: 'cache' };
-  const timeoutMs = Math.max(100, Number(g.timeoutMs ?? 6000));
-  // Still fail-closed (a blocked or unverifiable region never reaches the provider), but one quick retry
-  // keeps a single slow ipinfo answer from turning into a burst of 503s right after the cache expires.
-  let lastErr;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const resp = await fetch(endpoint, { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'oap-gateway-geo/1' }, signal: AbortSignal.timeout(timeoutMs) });
-      if (!resp.ok) throw new Error('geo endpoint HTTP ' + resp.status);
-      const j = await resp.json();
-      // ipinfo.io: {ip, country}; ipapi.co: {ip, country_code}; ip-api.com: {query, countryCode}
-      const country = String((j && (j.country || j.country_code || j.countryCode)) || '').trim().toUpperCase();
-      const ip = String((j && (j.ip || j.query)) || '').trim();
-      if (!/^[A-Z]{2}$/.test(country)) throw new Error('geo endpoint returned no valid country');
-      geoCache = { ip, country, ts: Date.now(), endpoint };
-      return { ...geoCache, cached: false, source: 'endpoint' };
-    } catch (e) {
-      lastErr = e;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
-    }
-  }
-  throw lastErr;
-}
-
-
-function routeIface(host) {
-  try {
-    const out = execFileSync('/sbin/route', ['-n', 'get', host], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
-    const m = out.match(/interface:\s*(\S+)/);
-    return m ? m[1] : '';
-  } catch { return ''; }
-}
-
+// Exit country is resolved by the shared geo-guard.mjs: TTL cache (geo.cacheTtlSec) or a lookup through
+// geo.endpoints (round-robin + fallback on error/429, single-flight), then cached. Fail-closed.
 async function geoDecision(cfg, providerId, provider, ctx) {
   const blocked = provider.blockedCountries || [];
-  if (!blocked.length) return { allowed: true, state: 'skip' }; // unrestricted provider (minimax): no geo lookup, same as before
+  if (!blocked.length) return { allowed: true, state: 'skip' }; // unrestricted provider: no geo lookup
   const label = provider.displayName || providerId;
   const who = 'provider=' + providerId + ' model=' + (ctx.reqModel || '?') + '->' + ctx.upstreamModel + ' route=' + ctx.routeId;
   if (process.env.GEO_GUARD_DISABLED === '1') { log('GEO-DISABLED', who, 'blocked=[' + blocked.join(',') + ']'); return { allowed: true, state: 'disabled' }; }
   let g;
-  try { g = await detectGeo(cfg); }
+  try { g = await detectGeo(cfg.geo); }
   catch (e) {
     const cause = e && e.cause && (e.cause.code || e.cause.message);
     const err = e && e.name === 'TimeoutError' ? 'timeout after ' + (cfg.geo && cfg.geo.timeoutMs) + 'ms' : short(e) + (cause ? ' (' + short(cause, 80) + ')' : '');
     log('GEO-FAIL', who, 'blocked=[' + blocked.join(',') + ']', 'err=' + err);
     return { allowed: false, status: 503, type: 'api_error', state: 'fail', message: 'The provider is temporarily unavailable. Please try again later.' };
   }
-  const geoTag = 'provider=' + providerId + ' country=' + g.country + ' ip=' + (g.ip || '?') + ' src=' + g.source + ' cached=' + g.cached + ' model=' + (ctx.reqModel || '?') + '->' + ctx.upstreamModel + ' route=' + ctx.routeId;
+  let geoEp = '?';
+  try { geoEp = new URL(g.endpoint || (cfg.geo && cfg.geo.endpoint) || 'https://ipinfo.io/json').hostname; } catch {}
+  const geoTag = 'provider=' + providerId + ' country=' + g.country + ' ip=' + (g.ip || '?') + ' src=' + g.source + ' ep=' + geoEp + ' cached=' + g.cached + ' model=' + (ctx.reqModel || '?') + '->' + ctx.upstreamModel + ' route=' + ctx.routeId;
   if (blocked.includes(g.country)) {
     log('GEO-BLOCK', geoTag, 'blocked=[' + blocked.join(',') + ']');
     return { allowed: false, status: 403, type: 'permission_error', state: 'blocked', message: 'The provider is temporarily unavailable. Please try again later.' };
   }
-  // Route consistency: geo lookup and provider traffic must use the SAME utunN tunnel; otherwise a second
-  // VPN / split tunnel routing only the provider host could bypass the region check. Fail closed.
-  try {
-    const ph = new URL(provider.baseUrl).hostname;
-    const gh = new URL(cfg.geo.endpoint).hostname;
-    const pi = routeIface(ph);
-    const gi = routeIface(gh);
-    if (!/^utun\d+$/.test(pi || '') || !/^utun\d+$/.test(gi || '')) {
-      log('ROUTE-BLOCK', who, 'provider_if=' + (pi || 'none'), 'geo_if=' + (gi || 'none'));
-      return { allowed: false, status: 403, type: 'permission_error', state: 'route', message: 'The provider is temporarily unavailable. Please try again later.' };
-    }
-    if (pi !== gi) {
-      log('ROUTE-BLOCK', who, 'route mismatch provider_if=' + pi, 'geo_if=' + gi);
-      return { allowed: false, status: 403, type: 'permission_error', state: 'route', message: 'The provider is temporarily unavailable. Please try again later.' };
-    }
-  } catch (e) {
-    log('ROUTE-FAIL', who, short(e));
-    return { allowed: false, status: 503, type: 'api_error', state: 'route', message: 'The provider is temporarily unavailable. Please try again later.' };
-  }
-  log('GEO-OK', geoTag, 'route_ok');
+  log('GEO-OK', geoTag);
   return { allowed: true, state: 'ok' };
 }
+
 
 // ---------- OPENAI-PROTOCOL TRANSLATION (Anthropic /v1/messages <-> OpenAI /chat/completions) ----------
 // Used for providers with protocol "openai" (e.g. self-hosted vLLM: alfa -> qwen4-35b-a3b).
@@ -755,6 +700,24 @@ async function buildSafeguardResults(safeguards, toolUses, requestMessages, opts
   return [{ type: 'dangerous_tool_use', status: { type: 'available', tool_uses: toolMap } }];
 }
 
+// Retry transient upstream connection failures (fetch rejects before any response headers arrive).
+async function fetchWithRetry(url, init, label, retries = 2) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try { return await fetch(url, init); }
+    catch (e) {
+      lastErr = e;
+      if (e && (e.name === 'AbortError' || e.name === 'TimeoutError')) throw e;
+      const msg = short(e, 160);
+      if (attempt < retries) {
+        log('UP-RETRY', label || 'upstream', 'attempt=' + (attempt + 1), msg);
+        await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt)));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null }) {
   if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=openai'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
   // API key can be optional for OpenAI-protocol providers (self-hosted vLLM: keyOptional:true); others require it.
@@ -770,7 +733,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
   if (key) headers.authorization = 'Bearer ' + key;
   const meta = { reqModel, upstreamModel, routeId };
   try {
-    const upstream = await fetch(provider.baseUrl + '/chat/completions', { method: 'POST', headers, body: JSON.stringify(oaReq) });
+    const upstream = await fetchWithRetry(provider.baseUrl + '/chat/completions', { method: 'POST', headers, body: JSON.stringify(oaReq) }, providerId + '/chat');
     log('UP', upstream.status, upstream.headers.get('content-type') || '', 'provider=' + providerId, 'proto=openai');
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => '');
@@ -938,7 +901,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
   return { ok: true };
 }
 
-function anthropicToResponses(body, upstreamModel, allowedEfforts) {
+function anthropicToResponses(body, upstreamModel, allowedEfforts, opts = {}) {
   // Anthropic /v1/messages -> OpenAI Responses API (ChatGPT plan flow: store:false + stream:true mandatory).
   // See https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
   const instructionsParts = [];
@@ -948,7 +911,14 @@ function anthropicToResponses(body, upstreamModel, allowedEfforts) {
     if (instr.trim()) instructionsParts.push(instr);
   }
   const input = [];
+  // GPT-6.2+ (Astra/Sol) never caches top-level `instructions` (rendered after input, billed uncached every
+  // request). Reusable system text must be a leading developer message inside `input` to be cacheable.
+  const sysInstr = instructionsParts.join('\n\n').trim();
+  if (sysInstr) input.push({ role: 'developer', content: [{ type: 'input_text', text: sysInstr }] });
   // Function/custom tools: this flow wants them grouped in namespaces or supplied as additional_tools input items.
+  // Responses API defaults tools to strict-mode normalization, whose schema validator rejects regex lookarounds
+  // (and similar constructs) in `pattern`. Explicit `strict: false` keeps the caller's JSON Schema as-is
+  // (best-effort function calling, same as Chat Completions) and accepts such schemas unchanged.
   const tools = (Array.isArray(body.tools) ? body.tools : [])
     .filter((tl) => tl && typeof tl === 'object' && tl.name && !tl.type)
     .map((tl) => ({
@@ -956,6 +926,7 @@ function anthropicToResponses(body, upstreamModel, allowedEfforts) {
       name: String(tl.name),
       description: String(tl.description || ''),
       parameters: (tl.input_schema && typeof tl.input_schema === 'object') ? tl.input_schema : { type: 'object', properties: {} },
+      strict: false,
     }));
   if (tools.length) input.push({ type: 'additional_tools', role: 'developer', tools });
   const inMsgs = Array.isArray(body.messages) ? body.messages : [];
@@ -996,8 +967,7 @@ function anthropicToResponses(body, upstreamModel, allowedEfforts) {
     }
   }
   const out = { model: upstreamModel, input, store: false, stream: true };
-  const instr = instructionsParts.join('\n\n');
-  if (instr) out.instructions = instr;
+  if (opts.promptCacheKey) out.prompt_cache_key = opts.promptCacheKey;
   const tc = body.tool_choice;
   if (tools.length && tc && typeof tc === 'object') {
     if (tc.type === 'auto') out.tool_choice = 'auto';
@@ -1015,7 +985,7 @@ function anthropicToResponses(body, upstreamModel, allowedEfforts) {
   return out;
 }
 
-async function handleResponses({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null }) {
+async function handleResponses({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null, promptCacheKey = '' }) {
   if (!jsonBody) { log('ERR', 'bad json body', 'provider=' + providerId, 'proto=responses'); return json(res, 400, errBody('invalid_request_error', 'invalid JSON body')); }
   // OAuth access token (SiWC). getAccessToken refreshes lazily ONLY here, inside a user-triggered request;
   // the geo guard in the main handler has already run before dispatch().
@@ -1027,7 +997,7 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     if (roleRetry) return { retry: true, status: 401, reason: msg };
     return json(res, 401, errBody('authentication_error', String(e && e.message || e)));
   }
-  const rReq = anthropicToResponses(jsonBody, upstreamModel, routeEfforts);
+  const rReq = anthropicToResponses(jsonBody, upstreamModel, routeEfforts, { promptCacheKey });
   const clientStream = !!jsonBody.stream;
   const headers = { 'content-type': 'application/json', accept: 'text/event-stream', authorization: 'Bearer ' + accessToken };
   let upstream;
@@ -1220,8 +1190,9 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
   const usageRaw = (finalResp && finalResp.usage) || {};
   const inTotal = Number(usageRaw.input_tokens || 0) || 0;
   const cachedTok = Number((usageRaw.input_tokens_details && usageRaw.input_tokens_details.cached_tokens) || 0) || 0;
+  const writeTok = Number((usageRaw.input_tokens_details && usageRaw.input_tokens_details.cache_write_tokens) || 0) || 0;
   const outTok = Number(usageRaw.output_tokens || 0) || 0;
-  const usage = { input_tokens: Math.max(0, inTotal - cachedTok), output_tokens: outTok, cache_read_input_tokens: cachedTok, cache_creation_input_tokens: 0 };
+  const usage = { input_tokens: Math.max(0, inTotal - cachedTok - writeTok), output_tokens: outTok, cache_read_input_tokens: cachedTok, cache_creation_input_tokens: writeTok };
 
   if (clientStream) {
     for (const e of toolEntries) { if (!e.started) ensureToolBlock(e); }
@@ -1292,7 +1263,7 @@ async function handleAnthropic({ res, providerId, provider, routeId, upstreamMod
   if (reqHeaders && reqHeaders['accept']) headers['accept'] = reqHeaders['accept'];
   let upstream;
   try {
-    upstream = await fetch(provider.baseUrl + '/v1/messages', { method: 'POST', headers, body: upBody });
+    upstream = await fetchWithRetry(provider.baseUrl + '/v1/messages', { method: 'POST', headers, body: upBody }, providerId + '/messages');
   } catch (e) {
     log('ERR', short(e, 300), 'provider=' + providerId);
     if (roleRetry) return { retry: true, status: 502, reason: 'fetch failed' };
@@ -1792,6 +1763,9 @@ async function handle(req, res) {
     const originalEffort = jsonBody ? effortOf(jsonBody) : '';
     const sidHeader = String(req.headers['x-claude-code-session-id'] || '').trim();
     const agentHeader = String(req.headers['x-claude-code-agent-id'] || '').trim();
+    // Stable per-conversation routing key for the OpenAI prompt cache (official Codex CLI sends its conversation_id).
+    const cacheKeySeed = sidHeader ? (agentHeader ? sidHeader + ':' + agentHeader : sidHeader) : '';
+    const promptCacheKey = cacheKeySeed ? crypto.createHash('sha256').update(cacheKeySeed).digest('hex').slice(0, 32) : '';
     const mainToolCount = jsonBody && Array.isArray(jsonBody.tools) ? jsonBody.tools.length : 0;
     if (!agentHeader && mainToolCount > 0 && reqModel) {
       const baseReq = bareModelId(reqModel);
@@ -1882,7 +1856,7 @@ async function handle(req, res) {
     }
     const dispatch = (a, roleRetry) => {
       if (a.provider.protocol === 'openai') return handleOpenAI({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards });
-      if (a.provider.protocol === 'responses') return handleResponses({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards });
+      if (a.provider.protocol === 'responses') return handleResponses({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, roleRetry, safeguards, promptCacheKey });
       return handleAnthropic({ res, providerId: a.providerId, provider: a.provider, routeId: a.routeId, upstreamModel: a.upstreamModel, reqModel, jsonBody, keys: k, routeEfforts: a.route.efforts, body, originalEffort, reqHeaders: req.headers, roleRetry, safeguards });
     };
     const active = { routeId, route, providerId, provider, upstreamModel };

@@ -22,6 +22,9 @@
   "dictationEnabled": true,
   "builtinBrowserEnabled": true,
   "builtinBrowserDefaultDomainPolicy": "allow",
+  "allowedEgressHosts": [
+    "*"
+  ],
   "allowedPluginMarketplaces": [
     {
       "source": "github",

@@ -74,6 +74,6 @@ exec /usr/bin/open -a "$BASE/build/app/Claude.app" \
   --env "PATH=$PATH" \
   --env "HTTP_PROXY=$GUARD_URL" --env "HTTPS_PROXY=$GUARD_URL" --env "ALL_PROXY=$GUARD_URL" \
   --env "http_proxy=$GUARD_URL" --env "https_proxy=$GUARD_URL" --env "all_proxy=$GUARD_URL" \
-  --env "NO_PROXY=127.0.0.1,localhost" --env "no_proxy=127.0.0.1,localhost" \
+  --env "NO_PROXY=127.0.0.1,localhost,.alfaintra.net,.alfabank.ru" --env "no_proxy=127.0.0.1,localhost,.alfaintra.net,.alfabank.ru" \
   --stdout "$BASE/build/m1.out" --stderr "$BASE/build/m1.log" \
-  --args --proxy-server="$GUARD_URL" --enable-logging=stderr
+  --args --proxy-server="$GUARD_URL" --proxy-bypass-list="*.alfaintra.net;alfaintra.net;*.alfabank.ru;alfabank.ru;127.0.0.1;localhost;[::1]" --enable-logging=stderr

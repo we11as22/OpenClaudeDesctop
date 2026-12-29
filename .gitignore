@@ -41,3 +41,6 @@ build/asar-src/*
 node_modules/
 .DS_Store
 gateway/openai-plan-auth.json
+
+# local GitHub MCP token (never commit)
+github/token.txt

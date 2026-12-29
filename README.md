@@ -18,6 +18,7 @@ This repository contains **only our own scripts, configuration templates, gatewa
 - **Network guard** (`guard/guard.mjs` + `run.sh` / `launch-app.sh`): local HTTP(S) proxy that launches the app behind it and denies Anthropic/telemetry hosts.
 - **Local dictation** (`asr/`): macOS on-device speech recognition helper speaking the `claude.dictation.v1` WebSocket protocol on loopback.
 - **Local web search** (`search/`): stdio MCP server (`localsearch`) with `web_search` and `fetch_url`.
+- **Local GitHub MCP** (`github/`): read-only, token-efficient GitHub tools (search repos/code, tree, line-range file reads, commits, issues, PRs) for your own token (env, `github/token.txt` or `gh auth token`); added via the profile `claude_desktop_config.json`, see [github/README.md](github/README.md).
 - **Offline artifact libraries**: `scripts/fetch-offline-assets.mjs` downloads 118 third-party browser libraries (jQuery, lodash, ECharts, pdf.js, KaTeX, Leaflet, MathJax, Pyodide, Tailwind, TF.js, ...) plus 40 Google Fonts files for the Design font picker into `resources/frame/libs` and `resources/frame/runtime/_runtime`, served locally by the `/libs` route patches.
 - **iOS Simulator / Android Emulator from the chat** (Code sessions): stock app-hosted MCP tools `Claude Code iOS Simulator` / `Claude Code Android Emulator`, enabled by `iosSimulatorEnabled: true` in managed config; tested end-to-end (boot device, install/launch app, screenshot).
 - **Desktop computer use**: works after the two macOS grants described in [First run](#first-run-permissions) (System & App Protection Override + Screen Recording). Built-in browser computer use needs no extra grants.
@@ -36,9 +37,10 @@ This repository contains **only our own scripts, configuration templates, gatewa
 | `build/config/managed.{json,plist}` | Managed 3p config templates (tracked; placeholders) |
 | `build/tools/` | `pack.mjs` (`@electron/asar`), `patch-asar.mjs` (48 idempotent patches), `patch-ion-dist.mjs` (Artifacts empty state) |
 | `build/asar-src/` | Tracked overlay only: `bootstrap.js` and `package.json` |
-| `gateway/` | `server.mjs`, `providers.json`, `keys.env.example`, `openai-plan-auth.mjs`, `guard-policy.example.json` |
+| `gateway/` | `server.mjs`, `geo-guard.mjs`, `providers.json`, `keys.env.example`, `openai-plan-auth.mjs`, `guard-policy.example.json` |
 | `guard/` | `guard.mjs`, `run.sh` (direct launch), `launch-app.sh` (LaunchServices/TCC launch), `launcher.c`, `README.md`, optional pf firewall: `firewall-ai-block.mjs` + `firewall-ai-block-install.sh` |
 | `search/` | `search-mcp.mjs` (stdio MCP `localsearch`), `search.mjs` (optional HTTP shim), `README.md` |
+| `github/` | `github-mcp.mjs` (read-only, token-efficient GitHub MCP; 10 tools), `README.md` |
 | `asr/` | `speech-helper.swift`, `dictation-server.cjs`, `helper-Info.plist`, `disclaim-spawn.c`, `mock-helper.cjs`, `test-client.cjs` |
 | `DOWNLOADS.sha256` | SHA-256 for the files that live under `sources/` |
 | `LICENSE` | `MIT + NO CLAUDE License (MITNC-1.0)` — modified MIT with a no-Anthropic exclusion |
@@ -145,6 +147,7 @@ The commands are in [Quick start](#quick-start). Notes:
 ## 4. Managed config and auto-mode policy
 
 - `build/config/managed.json` / `managed.plist` are tracked **templates** with placeholders (`/ABSOLUTE/PATH/TO/OpenClaudeDesctop`, `YOUR_LOCAL_GATEWAY_KEY`, `node`). `bash scripts/apply-config.sh` renders gitignored `build/config/managed.local.json` + `managed.local.plist` (repo root, optional `LOCAL_GATEWAY_KEY`, `SEARCH_NODE`). Edit the template, then re-run it.
+- `allowedEgressHosts: ["*"]` in `managed.json` gives Code-session Bash normal network access (ssh/scp/curl/git). It is Claude Code's tool-egress allowlist: without it the Bash sandbox is fail-closed with an empty allowlist and blocks all network in Bash, and a narrow list also restricts the built-in browser/preview egress to those hosts. Prefer `["*"]` unless you intentionally want an org-style allowlist.
 - `gateway/guard-policy.json` (copy from `gateway/guard-policy.example.json`) holds `autoModeRules` (environment / allow / soft_deny / hard_deny), the judge tier and classifier model. `node scripts/sync-policy.mjs` copies `autoModeRules`, enables `autoModeEnabled` + `inferenceGatewayAutoModeServerChecks`, and rewrites `build/config/managed.plist` from `managed.json`. Then re-run `apply-config.sh` and `assemble.sh` so the app bundle picks it up (this re-signs the app).
 - The exact working 3p config keys and every patch are listed in [docs/REFERENCE.md](docs/REFERENCE.md).
 
@@ -178,7 +181,7 @@ Two ways:
 - `./guard/launch-app.sh` — starts the gateway (if not listening) and the network guard, then opens `build/app/Claude.app` through LaunchServices (`open -a`). **Use this for everyday use**: macOS TCC attributes Microphone/Speech/Screen Recording/Accessibility to `Claude.app` itself rather than to the terminal.
 - `./guard/run.sh [args]` — starts the guard and execs the app binary directly behind the proxy (useful for logs; TCC responsibility falls on the caller).
 
-Both pass `--proxy-server=http://127.0.0.1:18888` and keep loopback (gateway, dictation, search) out of the proxy. `guard/run.sh` uses `build/ud` as the profile; `guard/launch-app.sh` uses `build/ud-3p` (`CLAUDE_LOCAL_USERDATA` overrides both) so the profiles stay isolated from a real `~/Library/Application Support/Claude`. Optional Dock app: compile `guard/launcher.c` as `/Applications/Claude Code.app` (see the comment at the top of the file) so you can launch from Spotlight and keep TCC attribution to `Claude.app`.
+Both pass `--proxy-server=http://127.0.0.1:18888`, keep loopback (gateway, dictation, search) out of the proxy, and add `--proxy-bypass-list` for internal corporate domains (`*.alfaintra.net`, `*.alfabank.ru`) — the built-in browser needs those to connect directly, otherwise its private-document check sees the proxy's 127.0.0.1 and blocks CSS/JS subresources (`Blocked subresource to private-resolving host`). `guard/run.sh` uses `build/ud` as the profile; `guard/launch-app.sh` uses `build/ud-3p` (`CLAUDE_LOCAL_USERDATA` overrides both) so the profiles stay isolated from a real `~/Library/Application Support/Claude`. Optional Dock app: compile `guard/launcher.c` as `/Applications/Claude Code.app` (see the comment at the top of the file) so you can launch from Spotlight and keep TCC attribution to `Claude.app`.
 
 ## 9. Ban-safety for ChatGPT/OpenAI and Grok (optional guards)
 
@@ -186,22 +189,21 @@ Nothing here is required for local-only providers (MiniMax/DeepSeek with `blocke
 layers protect against provider region/ban heuristics and telemetry leaks when you route to
 OpenAI/ChatGPT-plan or xAI/Grok:
 
-1. **Gateway geo guard** (`gateway/providers.json` → `blockedCountries`): before each upstream call
-the gateway resolves the exit-IP country via `geo.endpoint` (ipinfo.io), caches it for
-`geo.cacheTtlSec`, and refuses with HTTP 403 when the country is blocked; a failed geo lookup returns
-HTTP 503 (fail-closed). `openai-plan` uses `cacheTtlSec: 0`, so every request (and every auth CLI
-step: authorize URL, token exchange, refresh, OIDC discovery, models, logout) re-checks the region
-immediately before any packet to OpenAI. Test with `GEO_GUARD_MOCK_COUNTRY=DE` or
-`GEO_GUARD_DISABLED=1` (local testing only).
-2. **Route consistency** (gateway): before any OpenAI/Grok request the interface used to reach the
-geo endpoint and the interface used to reach the provider host must both be `utunN` and the same
-interface; otherwise the request fails closed (403/503) without contacting the provider. This
-prevents a split tunnel or a second VPN from mixing exit countries.
-3. **Network guard** (always on behind `guard/launch-app.sh` / `run.sh`): blocks Anthropic API/auth,
+1. **Gateway geo guard** (`gateway/providers.json` → `blockedCountries`): the exit-IP country is kept in
+a small TTL cache (`geo.cacheTtlSec`; openai-plan: 300 s) shared by the gateway and the OpenAI-plan auth
+CLI via `gateway/geo-guard.mjs`. A cache hit reuses the country with no network lookup; on a miss the
+country is fetched from `geo.endpoints` — a round-robin list of free geo services (`api.country.is`,
+`ipwho.is`, `get.geojs.io`, `ident.me`, `ipinfo.io`) with fallback to the next one on error/429 and
+single-flight for parallel requests — and stored in the cache. The gateway refuses with HTTP 403 when
+the country is blocked; if every endpoint fails on an expired cache, it returns HTTP 503 (fail-closed).
+Egress enforcement (OpenAI/xAI only via a VPN tunnel) is left to the system firewall below; the gateway
+does not inspect routes. Test with `GEO_GUARD_MOCK_COUNTRY=DE` or `GEO_GUARD_DISABLED=1` (local
+testing only).
+2. **Network guard** (always on behind `guard/launch-app.sh` / `run.sh`): blocks Anthropic API/auth,
 `*.claude.ai` downloads, Sentry/Datadog/Statsig/feature-gates/GrowthBook telemetry and
 `storage.googleapis.com`; every allowed/denied host is logged to `guard/guard.log`. Override the
 deny list with `GUARD_DENY=...`; strict allowlist mode: `GUARD_MODE=allowlist GUARD_ALLOW=...`.
-4. **Optional macOS pf firewall** (`guard/firewall-ai-block.mjs` +
+3. **Optional macOS pf firewall** (`guard/firewall-ai-block.mjs` +
 `guard/firewall-ai-block-install.sh`, needs `sudo` only when you want this): installs pf anchor
 `oap/ai-block` and LaunchDaemon `local.oap.ai-firewall`, which resolves OpenAI/xAI hosts
 (`api.openai.com`, `auth.openai.com`, `chatgpt.com`, `api.grok.com`, `api.x.ai`, ...; only
