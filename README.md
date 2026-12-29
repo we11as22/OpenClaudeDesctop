@@ -261,8 +261,11 @@ LaunchAgents to `~/Library/LaunchAgents/`:
 `Resources/managed.plist` and `Resources/asr` from its own bundle, so the app launched from
 `/Applications` needs no terminal. The support scripts/config stay in this repo
 (`claude-desktop-local/gateway|guard` or the repo root if you built in place); the LaunchAgents
-point there. Logs: `~/Library/Application Support/ClaudeLocal/logs-3p/main.log`,
-`gateway/gateway.launchd.log`, `guard/guard.launchd.log`. To undo: `launchctl bootout
+point there. Logs: `~/Library/Application Support/ClaudeLocal/logs-3p/main.log`, `gateway/gateway.log`,
+`guard/guard.log` (rotate to `.1` at 10 MiB; under launchd stdout files keep only stderr/crashes).
+Settings: `GATEWAY_LOG=off` / `GUARD_LOG=off`, `GATEWAY_LOG_MAX_BYTES` / `GUARD_LOG_MAX_BYTES`; for
+LaunchAgents pass `OAP_LOG_DIR=/tmp/oap-logs`, `OAP_LOG_DISABLED=1` or `OAP_LOG_MAX_BYTES=…` to
+`scripts/install-native.sh`. To undo: `launchctl bootout
 gui/$(id -u)/local.oap.claude-{gateway,guard,env}`, remove the three plists, delete
 `/Applications/Claude.app` (profile stays in `~/Library/Application Support/ClaudeLocal-3p`).
 

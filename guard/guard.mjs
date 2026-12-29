@@ -6,7 +6,8 @@
 //      "127.0.0.1,localhost"; used in allowlist mode),
 //      GUARD_DENY (same syntax; replaces the built-in Anthropic/telemetry deny list; used in
 //      allow-with-denylist mode, where everything not on the deny list is allowed),
-//      GUARD_LOG (default guard.log next to this file).
+//      GUARD_LOG (default guard.log next to this file; off/0/none disables logging),
+//      GUARD_LOG_MAX_BYTES (default 10 MiB, 0 disables rotation; rotates to <log>.1).
 import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
@@ -15,7 +16,9 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.GUARD_PORT || 18888);
-const LOG = process.env.GUARD_LOG || path.join(HERE, 'guard.log');
+const LOG_RAW = String(process.env.GUARD_LOG ?? '').trim() || path.join(HERE, 'guard.log');
+const LOG = /^(off|0|false|no|none|disabled)$/i.test(LOG_RAW) ? '' : LOG_RAW;
+const LOG_MAX_BYTES = Math.max(0, Number(process.env.GUARD_LOG_MAX_BYTES ?? (10 * 1024 * 1024)) || 0);
 const ALLOW_SPEC = (process.env.GUARD_ALLOW ?? '').trim() || '127.0.0.1,localhost';
 const MODE = (process.env.GUARD_MODE ?? '').trim().toLowerCase() || 'allowlist';
 
@@ -118,9 +121,18 @@ function fmtTarget(host, port) {
 
 // One line per decision: "<ISO time> <method> <host:port> <allowed|denied>"
 function logLine(method, host, port, verdict) {
+  if (!LOG) return;
   const m = String(method || '-').replace(/[\s\r\n]+/g, ' ');
   const line = new Date().toISOString() + ' ' + m + ' ' + fmtTarget(host, port) + ' ' + verdict + '\n';
   try {
+    if (LOG_MAX_BYTES > 0) {
+      try {
+        if (fs.statSync(LOG).size >= LOG_MAX_BYTES) {
+          try { fs.unlinkSync(LOG + '.1'); } catch {}
+          fs.renameSync(LOG, LOG + '.1');
+        }
+      } catch {}
+    }
     fs.appendFileSync(LOG, line);
   } catch (e) {
     console.error('[guard] log write failed:', e.message);
@@ -442,5 +454,5 @@ server.listen(PORT, '127.0.0.1', () => {
   const policy = MODE === 'allow-with-denylist'
     ? 'mode=allow-with-denylist deny=[' + fmt(DENY_RULES) + ']'
     : 'allow=[' + fmt(RULES) + ']';
-  console.error('[guard] listening on http://127.0.0.1:' + PORT + ' ' + policy + ' log=' + LOG);
+  console.error('[guard] listening on http://127.0.0.1:' + PORT + ' ' + policy + ' log=' + (LOG || 'off'));
 });

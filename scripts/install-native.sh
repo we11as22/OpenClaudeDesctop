@@ -53,7 +53,7 @@ done
 sleep 1
 rm -f "$BASE/gateway/gateway.pid" "$BASE/guard/guard.pid"
 mkdir -p "$AGENTS"
-BASE="$BASE" PROFILE="$PROFILE" NODE="$NODE" AGENTS="$AGENTS" ROOT="$ROOT" python3 - <<'PY'
+BASE="$BASE" PROFILE="$PROFILE" NODE="$NODE" AGENTS="$AGENTS" ROOT="$ROOT" OAP_LOG_DIR="${OAP_LOG_DIR:-}" OAP_LOG_DISABLED="${OAP_LOG_DISABLED:-}" OAP_LOG_MAX_BYTES="${OAP_LOG_MAX_BYTES:-}" python3 - <<'PY'
 import json, os, plistlib
 base=os.environ['BASE']; node=os.environ['NODE']; agents=os.environ['AGENTS']; root=os.environ['ROOT']
 prov=json.load(open(os.path.join(base,'gateway','providers.json'), encoding='utf-8'))
@@ -65,12 +65,25 @@ for rid,r in (prov.get('routes') or {}).items():
 ctx_json=json.dumps(ctx, separators=(',',':'))
 env_cmd="launchctl setenv CLAUDE_LOCAL_MODEL_CONTEXT_MAP '" + ctx_json + "'"
 ca=os.path.expanduser('~/st-ca-root.pem')
+log_dir=(os.environ.get('OAP_LOG_DIR') or '').strip()
+log_off=(os.environ.get('OAP_LOG_DISABLED') or '').strip().lower() in ('1','true','yes','on')
+log_max=(os.environ.get('OAP_LOG_MAX_BYTES') or '').strip()
+if log_dir: os.makedirs(log_dir, exist_ok=True)
+gw_log_dir=log_dir or os.path.join(base,'gateway')
+gd_log_dir=log_dir or os.path.join(base,'guard')
 gw_env={'PORT':'27183'}
 if os.path.isfile(ca): gw_env['NODE_EXTRA_CA_CERTS']=ca
+if log_off: gw_env['GATEWAY_LOG']='off'
+elif log_dir: gw_env['GATEWAY_LOG']=os.path.join(log_dir,'gateway.log')
+if log_max: gw_env['GATEWAY_LOG_MAX_BYTES']=log_max
+guard_env={'GUARD_MODE':'allow-with-denylist','GUARD_PORT':'18888'}
+if log_off: guard_env['GUARD_LOG']='off'
+elif log_dir: guard_env['GUARD_LOG']=os.path.join(log_dir,'guard.log')
+if log_max: guard_env['GUARD_LOG_MAX_BYTES']=log_max
 plists={
  'local.oap.claude-env': {'Label':'local.oap.claude-env','ProgramArguments':['/bin/sh','-c',env_cmd],'RunAtLoad':True},
- 'local.oap.claude-gateway': {'Label':'local.oap.claude-gateway','ProgramArguments':[node, os.path.join(base,'gateway','server.mjs')],'WorkingDirectory':os.path.join(base,'gateway'),'EnvironmentVariables':gw_env,'RunAtLoad':True,'KeepAlive':True,'StandardOutPath':os.path.join(base,'gateway','gateway.launchd.log'),'StandardErrorPath':os.path.join(base,'gateway','gateway.launchd.log')},
- 'local.oap.claude-guard': {'Label':'local.oap.claude-guard','ProgramArguments':[node, os.path.join(base,'guard','guard.mjs')],'WorkingDirectory':os.path.join(base,'guard'),'EnvironmentVariables':{'GUARD_MODE':'allow-with-denylist','GUARD_PORT':'18888'},'RunAtLoad':True,'KeepAlive':True,'StandardOutPath':os.path.join(base,'guard','guard.launchd.log'),'StandardErrorPath':os.path.join(base,'guard','guard.launchd.log')},
+ 'local.oap.claude-gateway': {'Label':'local.oap.claude-gateway','ProgramArguments':[node, os.path.join(base,'gateway','server.mjs')],'WorkingDirectory':os.path.join(base,'gateway'),'EnvironmentVariables':gw_env,'RunAtLoad':True,'KeepAlive':True,'StandardOutPath':os.path.join(gw_log_dir,'gateway.launchd.log'),'StandardErrorPath':os.path.join(gw_log_dir,'gateway.launchd.log')},
+ 'local.oap.claude-guard': {'Label':'local.oap.claude-guard','ProgramArguments':[node, os.path.join(base,'guard','guard.mjs')],'WorkingDirectory':os.path.join(base,'guard'),'EnvironmentVariables':guard_env,'RunAtLoad':True,'KeepAlive':True,'StandardOutPath':os.path.join(gd_log_dir,'guard.launchd.log'),'StandardErrorPath':os.path.join(gd_log_dir,'guard.launchd.log')},
 }
 for label,data in plists.items():
     p=os.path.join(agents,label+'.plist')
@@ -103,5 +116,5 @@ lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -E ':(27183|18888)\b' | awk '{pri
 curl -s --max-time 3 http://127.0.0.1:27183/ || true; echo
 echo "install-native: done. Launch with: open -a Claude   (or Spotlight/Dock)."
 echo "  gateway: $BASE/gateway/server.mjs  guard: $BASE/guard/guard.mjs"
-echo "  logs:    $PROFILE/logs/main.log  |  $BASE/gateway/gateway.launchd.log  |  $BASE/guard/guard.launchd.log"
+echo "  logs:    $PROFILE/logs/main.log  |  ${OAP_LOG_DIR:-$BASE/gateway/gateway.launchd.log}  |  ${OAP_LOG_DIR:-$BASE/guard/guard.launchd.log}"
 echo "  note:    TCC grants (computer use / screen recording) are bound to the ad-hoc signature; this copy keeps the same signature. Re-grant if macOS asks."

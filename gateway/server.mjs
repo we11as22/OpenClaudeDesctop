@@ -96,10 +96,30 @@ if (PUBLIC_DNS_HOSTS.size) {
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 27183);
-const LOG = process.env.GATEWAY_LOG || path.join(DIR, 'gateway.log');
+// Logging: GATEWAY_LOG (path, or off/0/none to disable), GATEWAY_LOG_MAX_BYTES (default 10 MiB; 0 disables
+// rotation; rotated file is <log>.1), GATEWAY_LOG_CONSOLE (1/0; default: only on a TTY — under launchd
+// stdout is redirected to a file and would duplicate every line).
+const LOG_RAW = String(process.env.GATEWAY_LOG ?? '').trim() || path.join(DIR, 'gateway.log');
+const LOG = /^(off|0|false|no|none|disabled)$/i.test(LOG_RAW) ? '' : LOG_RAW;
+const LOG_MAX_BYTES = Math.max(0, Number(process.env.GATEWAY_LOG_MAX_BYTES ?? (10 * 1024 * 1024)) || 0);
+const LOG_CONSOLE = process.env.GATEWAY_LOG_CONSOLE != null
+  ? !/^(off|0|false|no|none)$/i.test(String(process.env.GATEWAY_LOG_CONSOLE).trim())
+  : !!process.stdout.isTTY;
 const KEYS_FILE = process.env.KEYS_FILE || path.join(DIR, 'keys.env');
 const CONFIG_FILE = process.env.PROVIDERS_FILE || path.join(DIR, 'providers.json');
-const log = (...a) => { const line = new Date().toISOString() + ' ' + a.join(' '); try { fs.appendFileSync(LOG, line + '\n'); } catch {} console.log(line); };
+function rotateLogIfNeeded(file, max) {
+  if (!file || !(max > 0)) return;
+  try {
+    if (fs.statSync(file).size < max) return;
+    try { fs.unlinkSync(file + '.1'); } catch {}
+    fs.renameSync(file, file + '.1');
+  } catch {}
+}
+const log = (...a) => {
+  const line = new Date().toISOString() + ' ' + a.join(' ');
+  if (LOG) { try { rotateLogIfNeeded(LOG, LOG_MAX_BYTES); fs.appendFileSync(LOG, line + '\n'); } catch {} }
+  if (LOG_CONSOLE) { try { console.log(line); } catch {} }
+};
 
 function loadKeys() {
   const out = {};
@@ -1760,7 +1780,7 @@ async function handle(req, res) {
     let jsonBody = null; try { jsonBody = JSON.parse(body || '{}'); } catch {}
     const reqModel = jsonBody && typeof jsonBody.model === 'string' ? jsonBody.model : '';
     // Phase-0 diagnostics: keep raw classifier requests (auto mode) so the local guard adapter can mirror the expected format.
-    if (/\/evaluate_safeguards\b/.test(url.pathname) || /security monitor for autonomous AI coding agents/i.test(JSON.stringify(jsonBody && jsonBody.system || ''))) {
+    if (process.env.GATEWAY_DUMP_GUARD_REQ === '1' && (/\/evaluate_safeguards\b/.test(url.pathname) || /security monitor for autonomous AI coding agents/i.test(JSON.stringify(jsonBody && jsonBody.system || '')))) {
       try {
         const f = path.join(DIR, 'guard-req.log');
         try { if (fs.statSync(f).size > 5 * 1024 * 1024) fs.truncateSync(f, 0); } catch {}
