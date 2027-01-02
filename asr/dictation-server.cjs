@@ -8,8 +8,10 @@
 //     * server -> client: {"type":"KeepAliveAck"}, {"type":"TranscriptInterim","data":...},
 //                         {"type":"TranscriptText","data":...}, {"type":"TranscriptEndpoint"},
 //                         {"type":"TranscriptStreamEnd"}, {"type":"TranscriptError","error_code":...}
-//   - Recognition is done by the local Swift helper (asr/speech-helper) using
-//     SFSpeechRecognizer with requiresOnDeviceRecognition = true. No network involved.
+//   - Recognition is done by the local Swift helper (asr/speech-helper), normally Apple
+//     SpeechAnalyzer + DictationTranscriber (macOS 26+, same models as system Dictation).
+//     Helpers that emit streaming:true in their ready event own the final/partial boundaries;
+//     legacy SFSpeechRecognizer helpers keep the text-diff heuristics below. No network involved.
 
 const path = require('path');
 const fs = require('fs');
@@ -48,6 +50,7 @@ function startDictationServer(opts) {
     let ended = false;
     let lastInterim = '';
     let lastPartialAt = 0;
+    let streamingHelper = false; // helper emits final/partial itself (DictationTranscriber / TinyASR): trust its boundaries
     let closeTimer = null;
     let stdoutBuf = '';
     const t0 = Date.now();
@@ -135,11 +138,13 @@ function startDictationServer(opts) {
     const commitSegment = (text, label) => {
       let out = String(text || '').trim();
       if (!out) return;
-      const stripped = stripCommittedPrefix(out);
-      if (stripped.trimmed) {
-        LOG('dedupe stripped repeated prefix', JSON.stringify(out.slice(0, 60)));
-        out = stripped.text.trim();
-        if (!out) return;
+      if (!streamingHelper) {
+        const stripped = stripCommittedPrefix(out);
+        if (stripped.trimmed) {
+          LOG('dedupe stripped repeated prefix', JSON.stringify(out.slice(0, 60)));
+          out = stripped.text.trim();
+          if (!out) return;
+        }
       }
       lastCommitted = out;
       lastCommittedAt = Date.now();
@@ -177,9 +182,17 @@ function startDictationServer(opts) {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'ready') {
         lastInterim = '';
-        LOG('helper ready', JSON.stringify({ locale: msg.locale, sampleRate: msg.sampleRate, onDevice: msg.onDevice, auth: msg.auth, source: msg.source }));
+        streamingHelper = msg.streaming === true;
+        LOG('helper ready', JSON.stringify({ locale: msg.locale, sampleRate: msg.sampleRate, onDevice: msg.onDevice, auth: msg.auth, source: msg.source, streaming: streamingHelper }));
       } else if (msg.type === 'partial') {
         if (typeof msg.text === 'string' && msg.text.trim()) {
+          if (streamingHelper) {
+            lastInterim = msg.text;
+            lastPartialAt = Date.now();
+            LOG('partial', el(), JSON.stringify(msg.text.slice(0, 120)));
+            sendJson({ type: 'TranscriptInterim', data: msg.text });
+            return;
+          }
           const prev = lastInterim;
           const now = Date.now();
           const gapMs = lastPartialAt ? now - lastPartialAt : 0;
@@ -216,6 +229,10 @@ function startDictationServer(opts) {
         const text = typeof msg.text === 'string' ? msg.text : '';
         const prev = lastInterim;
         lastInterim = '';
+        if (streamingHelper) {
+          if (text.trim()) commitSegment(text, 'final segment');
+          return;
+        }
         const gapMs = lastPartialAt ? Date.now() - lastPartialAt : 0;
         if (!text.trim() && prev.trim()) {
           // A pause can make the on-device recognizer finish the segment with empty text;

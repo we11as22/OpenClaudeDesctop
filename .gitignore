@@ -44,3 +44,7 @@ gateway/openai-plan-auth.json
 
 # local GitHub MCP token (never commit)
 github/token.txt
+
+# tool caches / prototypes
+.codegraph/
+asr/tinyasr-helper/

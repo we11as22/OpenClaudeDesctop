@@ -13,7 +13,8 @@ cp "$SRC" "$LIB"
 chown root:wheel "$LIB"; chmod 755 "$LIB"
 
 if [ ! -f "$ANCHOR" ]; then
-  printf 'table <oap_ai_v4> persist\ntable <oap_ai_v6> persist\npass out quick on utun* inet to <oap_ai_v4>\npass out quick on utun* inet6 to <oap_ai_v6>\nblock drop out quick inet to <oap_ai_v4>\nblock drop out quick inet6 to <oap_ai_v6>\n' > "$ANCHOR"
+  # Fail-closed initial anchor: no pass rule until the daemon detects the default-route tunnel interface.
+  printf 'table <oap_ai_v4> persist\ntable <oap_ai_v6> persist\nblock drop out quick inet to <oap_ai_v4>\nblock drop out quick inet6 to <oap_ai_v6>\n' > "$ANCHOR"
 fi
 chown root:wheel "$ANCHOR"; chmod 644 "$ANCHOR"
 

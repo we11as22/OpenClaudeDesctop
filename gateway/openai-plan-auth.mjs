@@ -103,13 +103,17 @@ export async function assertRegionAllowed(logger) {
   } catch (e) {
     const msg = 'Region check unavailable (no VPN?) — request to OpenAI blocked';
     log('GEO-FAIL', msg, 'err=' + (e && e.message ? e.message : e));
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.nonRetryable = true;
+    throw err;
   }
   let geoEp = '?';
   try { geoEp = new URL(g.endpoint || geo.endpoint || 'https://ipinfo.io/json').hostname; } catch {}
   if (blocked.includes(g.country)) {
     log('GEO-BLOCK', 'provider=openai-plan country=' + g.country + ' ip=' + (g.ip || '?') + ' ep=' + geoEp + ' blocked=[' + blocked.join(',') + ']');
-    throw new Error('OpenAI (ChatGPT plan) is not available from your region (' + g.country + ') — enable VPN and retry');
+    const err = new Error('OpenAI (ChatGPT plan) is not available from your region (' + g.country + ') — enable VPN and retry');
+    err.nonRetryable = true;
+    throw err;
   }
   log('GEO-OK', 'provider=openai-plan country=' + g.country + ' ip=' + (g.ip || '?') + ' src=' + g.source + ' ep=' + geoEp + ' cached=' + g.cached);
 }
@@ -120,13 +124,46 @@ const OPENAI_HOSTS = new Set(['api.openai.com', 'auth.openai.com']);
 // The ONLY way this module (and the gateway) may talk to OpenAI: HTTPS to an allowlisted OpenAI host,
 // preceded by a fresh fail-closed region check (no cache) right before the request, never following
 // redirects. Every authorize / token / refresh / discovery / JWKS / models / responses call goes through it.
+// Human-readable cause chain for fetch/network errors: "fetch failed <- ECONNRESET: ..." (undici puts the
+// real error in e.cause, sometimes an AggregateError with .errors).
+export function errorDetail(e) {
+  if (!e) return '';
+  const out = [];
+  let c = e;
+  for (let depth = 0; c && depth < 5; depth++) {
+    let s = '';
+    if (Array.isArray(c.errors) && c.errors.length) {
+      s = c.errors.slice(0, 3).map((x) => (x && (x.code || x.message)) || String(x)).join(', ');
+    } else if (c.code) {
+      s = String(c.code) + (c.message && String(c.message) !== String(c.code) ? ': ' + String(c.message).slice(0, 120) : '');
+    } else if (depth === 0 && c.message) {
+      s = String(c.message).slice(0, 200);
+    }
+    if (s) out.push(s);
+    c = c.cause;
+  }
+  return out.join(' <- ');
+}
+
+function fetchErrorMessage(e) {
+  const detail = errorDetail(e).replace(/^fetch failed(?:\s*<-\s*)?/i, '').trim();
+  return 'fetch failed' + (detail ? ' [' + detail + ']' : '');
+}
+
 export async function guardedOpenAIFetch(url, options = {}, logger) {
   let u;
   try { u = new URL(String(url)); } catch { throw new Error('Invalid OpenAI URL'); }
   if (u.protocol !== 'https:') throw new Error('Refusing non-HTTPS request to ' + u.host);
   if (!OPENAI_HOSTS.has(u.hostname.toLowerCase())) throw new Error('Refusing request to non-OpenAI endpoint: ' + u.host);
   await assertRegionAllowed(logger);
-  const res = await fetch(u.toString(), { ...options, redirect: 'manual' });
+  let res;
+  try { res = await fetch(u.toString(), { ...options, redirect: 'manual' }); }
+  catch (e) {
+    const err = new Error(fetchErrorMessage(e));
+    err.network = true;
+    err.cause = e;
+    throw err;
+  }
   if (res.status >= 300 && res.status < 400) {
     try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch {}
     throw new Error('OpenAI endpoint ' + u.host + u.pathname + ' returned redirect HTTP ' + res.status + '; refusing to follow');
@@ -188,6 +225,13 @@ function parseTokenError(status, text) {
 }
 
 let refreshInFlight = null;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const REFRESH_MAX_ATTEMPTS = Math.max(1, Math.min(8, Number(process.env.OPENAI_PLAN_REFRESH_ATTEMPTS || 8)));
+const REFRESH_BACKOFF_MS = Math.max(0, Math.min(30000, Number(process.env.OPENAI_PLAN_REFRESH_BACKOFF_MS || 500)));
+const REFRESH_BACKOFF_CAP_MS = Math.max(0, Math.min(120000, Number(process.env.OPENAI_PLAN_REFRESH_BACKOFF_CAP_MS || 30000)));
+// Per-attempt timeout: bounds a stalled fetch (undici connect timeout 10 s, but headers can hang longer),
+// so 8 attempts stay within ~3 minutes (8 * 15 s + backoff 0.5+1+2+4+8+16+30 s) instead of hours.
+const REFRESH_ATTEMPT_TIMEOUT_MS = Math.max(1000, Math.min(120000, Number(process.env.OPENAI_PLAN_REFRESH_TIMEOUT_MS || 15000)));
 
 async function doRefresh(rec, logger) {
   if (!rec.refresh_token || !rec.client_id) {
@@ -199,14 +243,32 @@ async function doRefresh(rec, logger) {
     refresh_token: rec.refresh_token,
     resource: RESOURCE,
   });
-  const r = await guardedOpenAIFetch(TOKEN_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-    body: body.toString(),
-  }, logger);
-  if (!r.ok) {
-    const text = await r.text().catch(() => '');
-    throw new Error('OpenAI plan token refresh failed: ' + parseTokenError(r.status, text));
+  let r = null;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      // Every attempt goes through guardedOpenAIFetch -> assertRegionAllowed (fail-closed geo guard) and
+      // never follows redirects; a geo failure is nonRetryable and aborts immediately.
+      r = await guardedOpenAIFetch(TOKEN_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: body.toString(),
+        signal: AbortSignal.timeout(REFRESH_ATTEMPT_TIMEOUT_MS),
+      }, logger);
+      if (!r.ok) {
+        const text = await r.text().catch(() => '');
+        const err = new Error('OpenAI plan token refresh failed: ' + parseTokenError(r.status, text));
+        err.httpStatus = r.status;
+        err.transient = r.status === 429 || r.status >= 500;
+        throw err;
+      }
+      break;
+    } catch (e) {
+      const retryable = !!(e && (e.network || e.transient)) && !(e && e.nonRetryable);
+      if (!retryable || attempt >= REFRESH_MAX_ATTEMPTS) throw e;
+      const delay = Math.min(REFRESH_BACKOFF_CAP_MS, REFRESH_BACKOFF_MS * Math.pow(2, attempt - 1));
+      if (logger) logger('OPENAI-PLAN', 'refresh attempt ' + attempt + '/' + REFRESH_MAX_ATTEMPTS + ' failed (' + errorDetail(e) + '); retry in ' + delay + 'ms');
+      await sleep(delay);
+    }
   }
   const tok = await r.json();
   if (!tok || typeof tok.access_token !== 'string' || !tok.access_token) {
@@ -243,8 +305,6 @@ export async function getAccessToken(logger) {
   const updated = await refreshInFlight;
   return updated.access_token;
 }
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function login(opts = {}) {
   await assertRegionAllowed();

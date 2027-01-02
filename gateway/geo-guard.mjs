@@ -2,7 +2,22 @@
 // Exit country comes from a small TTL cache, or from the geo detector (round-robin over geo.endpoints with fallback)
 // and is then stored in the cache. Fail-closed: no country -> caller refuses the request.
 
+import { execFileSync } from 'node:child_process';
+
 const DEFAULT_ENDPOINT = 'https://ipinfo.io/json';
+
+// Default-route interface at the moment of a geo lookup (macOS: "route -n get default"). The TTL cache
+// is only valid while the egress interface is unchanged: toggling the VPN app off or a tunnel crash
+// flips utun* -> en* immediately, and a cached foreign exit country must not be trusted for the
+// remaining TTL — the cache entry is then ignored and a fresh lookup runs (fail-closed if it fails).
+function egressIface() {
+  if (process.platform !== 'darwin') return process.platform;
+  try {
+    const out = execFileSync('/sbin/route', ['-n', 'get', 'default'], { encoding: 'utf8', timeout: 1500 });
+    const m = /interface:\s*(\S+)/.exec(out);
+    return m ? m[1] : '';
+  } catch { return ''; }
+}
 
 // TTL cache: one entry { ip, country, ts, endpoint }; replaced on expiry. No growth (single object).
 let geoCache = null;
@@ -31,7 +46,8 @@ export async function detectGeo(g, log) {
   g = (g && typeof g === 'object') ? g : {};
   const ttlMs = Math.max(0, Number(g.cacheTtlSec ?? 300)) * 1000;
   const endpoints = geoEndpoints(g);
-  if (ttlMs > 0 && geoCache && endpoints.includes(geoCache.endpoint) && Date.now() - geoCache.ts < ttlMs) {
+  const iface = egressIface();
+  if (ttlMs > 0 && geoCache && iface && iface === geoCache.iface && endpoints.includes(geoCache.endpoint) && Date.now() - geoCache.ts < ttlMs) {
     return { ...geoCache, cached: true, source: 'cache' };
   }
   const timeoutMs = Math.max(100, Number(g.timeoutMs ?? 6000));
@@ -50,7 +66,7 @@ export async function detectGeo(g, log) {
         const country = parseGeoCountry(j);
         const ip = String((j && (j.ip || j.query)) || '').trim();
         if (!/^[A-Z]{2}$/.test(country)) throw new Error('geo endpoint returned no valid country (' + new URL(endpoint).hostname + ')');
-        geoCache = { ip, country, ts: Date.now(), endpoint };
+        geoCache = { ip, country, ts: Date.now(), endpoint, iface };
         return { ...geoCache, cached: false, source: 'endpoint' };
       } catch (e) {
         lastErr = e;

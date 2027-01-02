@@ -173,7 +173,21 @@ export class ResponsesWsConnection {
   }
 
   _handleFrame(fin, opcode, payload, rsv1 = false) {
-    if (opcode === 0x8) { this._connectionLost(new Error('ws close frame')); return; }
+    if (opcode === 0x8) {
+      let code = 0, reason = '';
+      try {
+        if (payload.length >= 2) {
+          code = payload.readUInt16BE(0);
+          reason = payload.subarray(2, Math.min(payload.length, 202)).toString('utf8').replace(/\s+/g, ' ').trim();
+        }
+      } catch {}
+      const err = new Error('ws close frame code=' + code + (reason ? ' reason=' + reason : ''));
+      err.wsClose = true;
+      err.wsCloseCode = code;
+      err.wsCloseReason = reason;
+      this._connectionLost(err);
+      return;
+    }
     if (opcode === 0x9) { try { this.socket && this.socket.write(encodeClientFrame(payload, 0xA)); } catch {} return; }
     if (opcode === 0xA) return;
     if (opcode === 0x1 || opcode === 0x2) { this._msgOpcode = opcode; this._msgParts = []; this._msgCompressed = !!rsv1; }

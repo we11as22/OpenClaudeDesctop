@@ -14,9 +14,9 @@ This repository contains **only our own scripts, configuration templates, gatewa
 
 - **Repacked app** `build/app/Claude.app`: stock Electron renamed to `Claude.app`, stock Electron `Info.plist` merged with the original's usage strings and icons, a fresh `app.asar` built from the original app plus our `bootstrap.js`, 48 anchored bundle patches, the original `ion-dist.asar` webview (optionally with the Artifacts empty-state patch), ad-hoc signed with reduced entitlements.
 - **3p mode without an Anthropic account**: managed plist (`deploymentMode: "3p"`) points the app at a local Anthropic-compatible gateway (`http://127.0.0.1:27183`); bootstrap disables telemetry/update switches, isolates the profile under `build/ud-3p`, and starts local services.
-- **Local gateway** (`gateway/server.mjs`): Anthropic Messages, OpenAI Chat Completions and OpenAI Responses passthrough with model routing from `providers.json`, SSE streaming, `/v1/models` discovery, roles/tiers, per-provider geo guard, local auto-mode classifier and provider-side safeguards, hot reload.
+- **Local gateway** (`gateway/server.mjs`): Anthropic Messages, OpenAI Chat Completions and OpenAI Responses passthrough with model routing from `providers.json`, SSE streaming, `/v1/models` discovery, roles/tiers, per-provider geo guard, local auto-mode classifier and provider-side safeguards, hot reload. It also rewrites Claude Code compaction into **3 parallel summary parts** (mirrors Claude Code 2.1.333+; per-provider compact routes/effort via `GATEWAY_COMPACT_ROUTES` / `GATEWAY_COMPACT_EFFORT`) because the 3p host disables the CLI's GrowthBook flags.
 - **Network guard** (`guard/guard.mjs` + `run.sh` / `launch-app.sh`): local HTTP(S) proxy that launches the app behind it and denies Anthropic/telemetry hosts.
-- **Local dictation** (`asr/`): macOS on-device speech recognition helper speaking the `claude.dictation.v1` WebSocket protocol on loopback.
+- **Local dictation** (`asr/`): macOS on-device speech recognition helper (SpeechAnalyzer + DictationTranscriber, same models as system Dictation) speaking the `claude.dictation.v1` WebSocket protocol on loopback.
 - **Local web search** (`search/`): stdio MCP server (`localsearch`) with `web_search` and `fetch_url`.
 - **Local GitHub MCP** (`github/`): read-only, token-efficient GitHub tools (search repos/code, tree, line-range file reads, commits, issues, PRs) for your own token (env, `github/token.txt` or `gh auth token`); added via the profile `claude_desktop_config.json`, see [github/README.md](github/README.md).
 - **Offline artifact libraries**: `scripts/fetch-offline-assets.mjs` downloads 118 third-party browser libraries (jQuery, lodash, ECharts, pdf.js, KaTeX, Leaflet, MathJax, Pyodide, Tailwind, TF.js, ...) plus 40 Google Fonts files for the Design font picker into `resources/frame/libs` and `resources/frame/runtime/_runtime`, served locally by the `/libs` route patches.
@@ -37,7 +37,7 @@ This repository contains **only our own scripts, configuration templates, gatewa
 | `build/config/managed.{json,plist}` | Managed 3p config templates (tracked; placeholders) |
 | `build/tools/` | `pack.mjs` (`@electron/asar`), `patch-asar.mjs` (48 idempotent patches), `patch-ion-dist.mjs` (Artifacts empty state) |
 | `build/asar-src/` | Tracked overlay only: `bootstrap.js` and `package.json` |
-| `gateway/` | `server.mjs`, `geo-guard.mjs`, `providers.json`, `keys.env.example`, `openai-plan-auth.mjs`, `guard-policy.example.json` |
+| `gateway/` | `server.mjs`, `responses-ws.mjs`, `geo-guard.mjs`, `providers.json`, `keys.env.example`, `openai-plan-auth.mjs`, `guard-policy.example.json` |
 | `guard/` | `guard.mjs`, `run.sh` (direct launch), `launch-app.sh` (LaunchServices/TCC launch), `launcher.c`, `README.md`, optional pf firewall: `firewall-ai-block.mjs` + `firewall-ai-block-install.sh` |
 | `search/` | `search-mcp.mjs` (stdio MCP `localsearch`), `search.mjs` (optional HTTP shim), `README.md` |
 | `github/` | `github-mcp.mjs` (read-only, token-efficient GitHub MCP; 10 tools), `README.md` |
@@ -87,7 +87,7 @@ node scripts/sync-policy.mjs
 bash scripts/apply-config.sh
 
 # 5. optional: local dictation helper (skip if you set dictationEnabled:false)
-( cd asr && swiftc -O -framework Speech -framework AVFoundation -o speech-helper speech-helper.swift \
+( cd asr && swiftc -O -parse-as-library -framework Speech -framework AVFoundation -framework CoreMedia -o speech-helper speech-helper.swift \
   && clang -O2 -Wl,-undefined,dynamic_lookup -o disclaim-spawn disclaim-spawn.c \
   && mkdir -p SpeechHelper.app/Contents/MacOS \
   && cp helper-Info.plist SpeechHelper.app/Contents/Info.plist \
@@ -207,8 +207,11 @@ deny list with `GUARD_DENY=...`; strict allowlist mode: `GUARD_MODE=allowlist GU
 `guard/firewall-ai-block-install.sh`, needs `sudo` only when you want this): installs pf anchor
 `oap/ai-block` and LaunchDaemon `local.oap.ai-firewall`, which resolves OpenAI/xAI hosts
 (`api.openai.com`, `auth.openai.com`, `chatgpt.com`, `api.grok.com`, `api.x.ai`, ...; only
-Cloudflare-range IPs accepted) and allows outbound traffic to those IPs **only on `utun*`** while
-dropping direct egress to them on Wi-Fi/Ethernet. The daemon refreshes the anchor and IP tables
+Cloudflare-range IPs accepted) and allows outbound traffic to those IPs **only on the interface
+currently carrying the default route, if it is a `utunN` tunnel** (for example Happ; a corporate
+VPN with split routes and no default gets no pass rule) while dropping direct egress to them on
+Wi-Fi/Ethernet and every other interface. When the default route is not a tunnel (VPN off), the
+anchor has no pass rule at all (fail-closed). The daemon refreshes the anchor and IP tables
 every 60 s, keeping old valid IPs.
 
 ```bash

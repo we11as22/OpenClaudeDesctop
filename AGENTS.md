@@ -141,12 +141,12 @@ template `build/config/managed.json` (not `.local`), re-run `sync-policy.mjs` (i
 
 ### Step 5 — Local dictation helper (optional; enabled by default)
 
-macOS TCC reads usage strings from the *responsible* process's bundle, so the helper is wrapped in
-`SpeechHelper.app` and launched through `disclaim-spawn`:
+The helper uses Apple SpeechAnalyzer + DictationTranscriber (macOS 26+; same on-device models as
+system Dictation) and is wrapped in `SpeechHelper.app` and launched through `disclaim-spawn`:
 
 ```bash
 cd asr
-swiftc -O -framework Speech -framework AVFoundation -o speech-helper speech-helper.swift
+swiftc -O -parse-as-library -framework Speech -framework AVFoundation -framework CoreMedia -o speech-helper speech-helper.swift
 clang -O2 -Wl,-undefined,dynamic_lookup -o disclaim-spawn disclaim-spawn.c
 mkdir -p SpeechHelper.app/Contents/MacOS
 cp helper-Info.plist SpeechHelper.app/Contents/Info.plist
@@ -192,9 +192,10 @@ Anthropic-compatible or `protocol: "openai"`/`"responses"` provider; hot-reloade
 Ban-safety guards (only relevant when routing to OpenAI/ChatGPT or xAI/Grok): the gateway enforces
 `blockedCountries` geo checks (TTL cache / geo detector; 403 blocked, 503 fail-closed), and the
 network guard logs every host. The optional pf firewall helper
-(`sudo bash guard/firewall-ai-block-install.sh`) allows OpenAI/xAI Cloudflare IPs only on `utun*`
-and drops direct egress to them; run it only if the user asks (needs sudo; undo steps are in
-README section 9).
+(`sudo bash guard/firewall-ai-block-install.sh`) allows OpenAI/xAI Cloudflare IPs only on the
+interface of the current default route when it is a `utunN` tunnel (full-tunnel VPN such as Happ;
+fail-closed with no pass rule otherwise) and drops egress to them on every other interface; run it
+only if the user asks (needs sudo; undo steps are in README section 9).
 `./guard/launch-app.sh` starts the gateway if `127.0.0.1:27183` is not listening; to test manually:
 `node gateway/server.mjs`.
 
@@ -289,4 +290,6 @@ built, where it is, what remains unverified, and any command that failed (with t
 | Code session hangs / tries `downloads.claude.ai` | Preseed CLI/VM (REFERENCE §7); guard blocks Anthropic downloads. |
 | Computer use card stays disabled | Grant for the real `Claude.app`: System & App Protection Override (`+` → app → **Override System Protections**) + Screen & System Audio Recording; then Continue. Re-grant after every re-sign. |
 | Simulator/emulator tools missing in chat | They exist only in **Code sessions** (`sessionType: ccd`), not Cowork/projects; ensure `iosSimulatorEnabled: true` in managed config and restart the app. |
+| Claude Code compact takes minutes / "Longer than usual" | The gateway rewrites compaction as 3 parallel summary parts (`COMPACT-PARALLEL-DONE … parts_out=…`; real 4 MB compact: 68.5 s, 6025 out tokens; config `GATEWAY_COMPACT_ROUTES` / `GATEWAY_COMPACT_EFFORT=medium`). The old 8–15 min single-request path only runs after `COMPACT-PARALLEL-FALLBACK` or with `GATEWAY_COMPACT_PARALLEL=0`. Do not queue duplicate `/compact`; WS/HTTP timeouts are 60 min (REFERENCE §3.1). |
+| `Credentials rejected` / `openai-plan auth: fetch failed` | Access token expired; transient refresh failure (check `gateway.log` for the cause code: `OPENAI-PLAN refresh attempt N/8 failed (…)` / `fetch failed [CODE]`; 8 attempts with backoff 0.5→30 s + 15 s per-attempt timeout already run, each via the geo-guarded fetch — GEO-BLOCK/GEO-FAIL are non-retryable). Run `cd gateway && node openai-plan-auth.mjs models` to refresh, check `status`, retry in Claude (no gateway restart needed). |
 | `verify.sh` fails | Fix reported cause: forbidden tracked artifacts, missing ignore rule, token-like string/path in tracked files, JSON/plist syntax, `managed.json` ≠ `managed.plist` (run `sync-policy.mjs`), or placeholder key changed. |

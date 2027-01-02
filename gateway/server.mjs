@@ -1171,11 +1171,97 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
   const stream = !!oaReq.stream;
   const headers = { 'content-type': 'application/json', accept: stream ? 'text/event-stream' : 'application/json' };
   if (key) headers.authorization = 'Bearer ' + key;
+  // xAI prompt-cache affinity: pin the conversation to one cache server (docs: prompt_cache_key / x-grok-conv-id).
+  let oaHost = '';
+  try { oaHost = new URL(String(provider.baseUrl || '')).hostname.toLowerCase(); } catch {}
+  const isXaiProvider = providerId === 'grok' || oaHost === 'api.grok.com' || oaHost === 'x.ai' || oaHost.endsWith('.x.ai');
+  if (isXaiProvider && sessionId) headers['x-grok-conv-id'] = sessionId;
   const meta = { reqModel, upstreamModel, routeId };
   const zb = await maybeZstd(JSON.stringify(oaReq), provider.zstdRequest === true);
   if (zb.enc) headers['content-encoding'] = zb.enc;
   const ctxKey = sessionId ? providerId + '|' + sessionId : '';
   const startUsage = estimateStartUsage(ctxKey, zb.raw);
+  // ---------- parallel compaction for OpenAI-chat providers (GATEWAY_COMPACT_ROUTES) ----------
+  if (COMPACT_PARALLEL_ENABLED && isCompactionRequest(jsonBody)) {
+    const tr = compactTargetRoute(providerId);
+    if (tr) {
+      try {
+        const t0 = Date.now();
+        const partEffort = COMPACT_EFFORT ? clampEffort(COMPACT_EFFORT, Array.isArray(tr.efforts) ? tr.efforts : []) : '';
+        log('COMPACT-PARALLEL', 'provider=' + providerId, 'proto=openai', 'model=' + (reqModel || upstreamModel) + '->' + tr.upstreamModel, 'effort=' + (partEffort || 'inherit'), 'parts=3');
+        const callPart = async (part) => {
+          const pb = JSON.parse(JSON.stringify(jsonBody));
+          delete pb.safeguards;
+          pb.model = tr.upstreamModel;
+          if (partEffort) {
+            pb.output_config = { ...(pb.output_config && typeof pb.output_config === 'object' ? pb.output_config : {}), effort: partEffort };
+            if (typeof pb.reasoning_effort === 'string') pb.reasoning_effort = partEffort;
+          }
+          if (!appendCompactAddendum(pb, compactPartAddendum(part.list))) throw new Error('compaction prompt marker not found');
+          const oa = anthropicToOpenAI(pb, tr.upstreamModel, tr.efforts || [], { chatTemplateKwargs: provider.chatTemplateKwargs === true });
+          const hj = { 'content-type': 'application/json', accept: 'text/event-stream' };
+          if (key) hj.authorization = 'Bearer ' + key;
+          if (isXaiProvider && sessionId) hj['x-grok-conv-id'] = sessionId;
+          let r;
+          try { r = await fetchWithRetry(provider.baseUrl + '/chat/completions', { method: 'POST', headers: hj, body: JSON.stringify(oa) }, providerId + '/chat'); }
+          catch (e) { throw new Error('compact part fetch: ' + short(e, 160)); }
+          if (!r || !r.ok) { const tx = r ? await r.text().catch(() => '') : ''; throw new Error('compact part HTTP ' + (r ? r.status : '?') + ' ' + String(tx).slice(0, 200)); }
+          const dec = new TextDecoder();
+          let b = '', out = '', u = null;
+          for await (const ch of r.body) {
+            if (res.destroyed || res.writableEnded) throw new Error('client gone');
+            b += dec.decode(ch, { stream: true });
+            let sep;
+            while ((sep = b.search(/\r?\n\r?\n/)) !== -1) {
+              const raw = b.slice(0, sep);
+              b = b.slice(sep + (b[sep] === '\r' ? 4 : 2));
+              const dl = raw.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart());
+              if (!dl.length) continue;
+              const ds = dl.join('\n');
+              if (ds === '[DONE]') continue;
+              let j; try { j = JSON.parse(ds); } catch { continue; }
+              if (j && j.error) throw new Error('compact part: ' + short(j.error.error || j.error.message || j.error, 200));
+              if (j && j.usage) u = j.usage;
+              const chd = (j && j.choices && j.choices[0] && j.choices[0].delta) || null;
+              if (chd && typeof chd.content === 'string') out += chd.content;
+            }
+          }
+          if (!out.trim()) throw new Error('compact part returned no text');
+          return { text: out, usage: u || {} };
+        };
+        const results = await Promise.all(COMPACT_PARTS.map(callPart));
+        const strip = (t) => { let s = String(t || '').trim(); const m = /<summary>([\s\S]*?)<\/summary>/i.exec(s); return m ? m[1].trim() : s; };
+        const bodyText = results.map((x, i) => (i === 0 ? '' : '\n\n') + strip(x.text)).join('');
+        const joined = '<summary>\n' + bodyText + '\n</summary>';
+        const u0 = results[0].usage || {};
+        const inTot = Number(u0.prompt_tokens || 0) || 0;
+        const cached = Number((u0.prompt_tokens_details && u0.prompt_tokens_details.cached_tokens) || 0) || 0;
+        const partOuts = results.map((x) => Number((x.usage || {}).completion_tokens || 0) || 0);
+        const outSum = partOuts.reduce((s, n) => s + n, 0);
+        const usage = { input_tokens: Math.max(0, inTot - cached), output_tokens: outSum, cache_read_input_tokens: cached, cache_creation_input_tokens: 0 };
+        if (inTot > 0) recordCtxUsage(ctxKey, inTot, zb.raw);
+        if (stream) {
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
+          sseWrite(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + newId('gw'), type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: startUsage.input_tokens || 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } });
+          sseWrite(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+          sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: joined } });
+          sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+          sseWrite(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage });
+          sseWrite(res, 'message_stop', { type: 'message_stop' });
+          res.end();
+        } else {
+          json(res, 200, { id: 'msg_' + newId('gw'), type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [{ type: 'text', text: joined }], stop_reason: 'end_turn', stop_sequence: null, usage });
+        }
+        log('COMPACT-PARALLEL-DONE', 'provider=' + providerId, 'proto=openai', 'ms=' + (Date.now() - t0), 'parts=3', 'stop=end_turn', 'in=' + usage.input_tokens, 'cr=' + cached, 'cw=0', 'out=' + outSum, 'parts_out=' + partOuts.join('/'));
+        return { ok: true };
+      } catch (e) {
+        if (res.destroyed || res.writableEnded) { log('CLIENT-ABORT', 'provider=' + providerId, 'compact-parallel'); return { ok: false }; }
+        log('COMPACT-PARALLEL-FALLBACK', 'provider=' + providerId, short(e, 260));
+        if (res.headersSent) { try { res.end(); } catch {} return { ok: false }; }
+      }
+    }
+  }
+
   try {
     let upstream = await fetchWithRetry(provider.baseUrl + '/chat/completions', { method: 'POST', headers, body: zb.body }, providerId + '/chat');
     if (!upstream.ok && zb.enc && [400, 413, 415].includes(upstream.status)) {
@@ -1208,7 +1294,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
       }
       recordCtxUsage(ctxKey, j && j.usage && j.usage.prompt_tokens, zb.raw);
       json(res, 200, out);
-      log('DONE', 200, 'provider=' + providerId, 'proto=openai', 'stop=' + out.stop_reason, 'in=' + out.usage.input_tokens, 'out=' + out.usage.output_tokens, 'tool_use=' + out.content.filter((b) => b.type === 'tool_use').length);
+      log('DONE', 200, 'provider=' + providerId, 'proto=openai', 'stop=' + out.stop_reason, 'in=' + out.usage.input_tokens, 'cr=' + out.usage.cache_read_input_tokens, 'cw=' + out.usage.cache_creation_input_tokens, 'out=' + out.usage.output_tokens, 'tool_use=' + out.content.filter((b) => b.type === 'tool_use').length);
       return;
     }
     // ----- streaming: OpenAI SSE chunks -> Anthropic SSE event sequence -----
@@ -1348,7 +1434,7 @@ async function handleOpenAI({ res, providerId, provider, routeId, upstreamModel,
     sseWrite(res, 'message_delta', { type: 'message_delta', delta: deltaOut, usage: { input_tokens: u.input_tokens, output_tokens: u.output_tokens, cache_read_input_tokens: u.cache_read_input_tokens, cache_creation_input_tokens: 0 } });
     sseWrite(res, 'message_stop', { type: 'message_stop' });
     res.end();
-    log('DONE', 200, 'provider=' + providerId, 'proto=openai', 'stream', 'stop=' + stopReason, 'in=' + u.input_tokens, 'out=' + u.output_tokens, 'tool_use=' + (hasTool ? tools.size : 0));
+    log('DONE', 200, 'provider=' + providerId, 'proto=openai', 'stream', 'stop=' + stopReason, 'in=' + u.input_tokens, 'cr=' + u.cache_read_input_tokens, 'cw=' + u.cache_creation_input_tokens, 'out=' + u.output_tokens, 'tool_use=' + (hasTool ? tools.size : 0));
   } catch (e) {
     log('ERR', short(e, 300), 'provider=' + providerId, 'proto=openai');
     if (roleRetry && !res.headersSent) return { retry: true, status: 502, reason: short(e, 120) };
@@ -1498,8 +1584,8 @@ const oaiTurnStateBySession = new Map();
 // Claude Code session + model; a new socket loses the chain (previous_response_id is socket-scoped).
 const RESPONSES_WS_ENABLED = String(process.env.GATEWAY_RESPONSES_WS ?? '1') !== '0';
 const RESPONSES_WS_MAX_SESSIONS = Math.max(1, Number(process.env.GATEWAY_RESPONSES_WS_MAX_SESSIONS || 64));
-const RESPONSES_WS_IDLE_MS = Math.max(30000, Number(process.env.GATEWAY_RESPONSES_WS_IDLE_MS || 10 * 60 * 1000));
-const RESPONSES_WS_REQUEST_TIMEOUT_MS = Math.max(60000, Number(process.env.GATEWAY_RESPONSES_WS_TIMEOUT_MS || 20 * 60 * 1000));
+const RESPONSES_WS_IDLE_MS = Math.max(30000, Number(process.env.GATEWAY_RESPONSES_WS_IDLE_MS || 60 * 60 * 1000));
+const RESPONSES_WS_REQUEST_TIMEOUT_MS = Math.max(60000, Number(process.env.GATEWAY_RESPONSES_WS_TIMEOUT_MS || 60 * 60 * 1000));
 
 function responsesWsEligible(provider, sessionId) {
   if (!RESPONSES_WS_ENABLED || !sessionId || !provider) return false;
@@ -1589,6 +1675,80 @@ function touchResponsesWsChain(st, log) {
     log('WS-IDLE-CLOSE', 'key=' + st.key.slice(0, 12));
   }, RESPONSES_WS_IDLE_MS);
   if (st.idleTimer.unref) st.idleTimer.unref();
+}
+
+// ---------- native-style parallel compaction (3 summary parts at once) ----------
+// Claude Code 2.1.333+ writes a compaction summary as three parallel replies (sections 1,2,7,8,9 /
+// 3,4,5 / 6, each <= 800 words, joined in order). In 3p Desktop mode the CLI never gets the GrowthBook
+// flag (DISABLE_GROWTHBOOK=1), so the gateway reproduces the same split for compaction requests: the
+// full history, prompt, model and effort stay identical in every part; only the summary instructions
+// are split. Any failure falls back to the ordinary single-request path.
+const COMPACT_WORD_CAP = Math.max(200, Math.min(4000, Number(process.env.GATEWAY_COMPACT_WORD_CAP || 800) || 800));
+const COMPACT_MARKER = 'create a detailed summary of the conversation so far';
+const COMPACT_PARALLEL_ENABLED = String(process.env.GATEWAY_COMPACT_PARALLEL ?? '1') !== '0';
+// Optional overrides applied ONLY to compaction requests (same provider/Responses transport):
+// GATEWAY_COMPACT_MODEL=<upstream model name, e.g. gpt-6.2-sol>, GATEWAY_COMPACT_EFFORT=low|medium|high|...
+const COMPACT_MODEL = String(process.env.GATEWAY_COMPACT_MODEL || '').trim();
+const COMPACT_EFFORT = String(process.env.GATEWAY_COMPACT_EFFORT || '').trim().toLowerCase();
+// Per-provider compact route map: GATEWAY_COMPACT_ROUTES="openai-plan=gpt-6.1-terra,minimax=deepseek-flash,grok=grok-4.7"
+// (the target route must belong to the same provider as the chat request; GATEWAY_COMPACT_MODEL is a legacy single fallback).
+const COMPACT_ROUTES = (() => {
+  const m = {};
+  for (const chunk of String(process.env.GATEWAY_COMPACT_ROUTES || '').split(',')) {
+    const i = chunk.indexOf('=');
+    if (i > 0) { const k = chunk.slice(0, i).trim(); const v = chunk.slice(i + 1).trim(); if (k && v) m[k] = v; }
+  }
+  return m;
+})();
+function compactTargetRoute(providerId) {
+  const id = String(COMPACT_ROUTES[providerId] || COMPACT_MODEL || '').trim();
+  if (!id) return null;
+  try {
+    const cfg = getConfig();
+    const r = cfg && cfg.routes && cfg.routes[id];
+    if (r && r.provider === providerId) return r;
+  } catch {}
+  return null;
+}
+const COMPACT_PARTS = [
+  { list: 'sections 1, 2, 7, 8 and 9', tag: '1,2,7-9' },
+  { list: 'sections 3, 4 and 5', tag: '3-5' },
+  { list: 'section 6', tag: '6' },
+];
+function compactPartAddendum(sectionList) {
+  return '\n\nFor this reply only: the summary is written in three parts at the same time, and this reply is one part.\n' +
+    'Write only ' + sectionList + ', with the numbers and names given above, inside <summary></summary> tags.\n' +
+    'The parts are then joined in order into one summary, so the reader will see every section.\n' +
+    'Sections 1, 2, 7, 8 and 9 are one part, sections 3, 4 and 5 are one part, and section 6 is one part.\n' +
+    'State each fact once, in the section where it belongs, and leave to the other parts what belongs in theirs.\n' +
+    'Each part is limited to ' + COMPACT_WORD_CAP + ' words; text that has to be kept word for word does not count toward that limit.\n' +
+    'Everything else in the instructions above still holds.\n' +
+    'This paragraph is about how to write this summary. The user did not write it.';
+}
+function isCompactionRequest(jsonBody) {
+  let found = false;
+  const scan = (v, depth) => {
+    if (found || depth > 6 || v == null) return;
+    if (typeof v === 'string') { if (v.length > 60 && v.includes(COMPACT_MARKER)) found = true; return; }
+    if (Array.isArray(v)) { for (const x of v) { scan(x, depth + 1); if (found) return; } return; }
+    if (typeof v === 'object') { for (const k of Object.keys(v)) { scan(v[k], depth + 1); if (found) return; } }
+  };
+  scan(jsonBody, 0);
+  return found;
+}
+function appendCompactAddendum(node, suffix, depth = 0) {
+  if (node == null || depth > 6) return 0;
+  let n = 0;
+  if (typeof node === 'string') return node.includes(COMPACT_MARKER) ? 1 : 0;
+  if (Array.isArray(node)) { for (const x of node) n += appendCompactAddendum(x, suffix, depth + 1); return n; }
+  if (typeof node === 'object') {
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (typeof v === 'string') { if (v.includes(COMPACT_MARKER)) { node[k] = v + suffix; n++; } }
+      else n += appendCompactAddendum(v, suffix, depth + 1);
+    }
+  }
+  return n;
 }
 
 async function handleResponses({ res, providerId, provider, routeId, upstreamModel, reqModel, jsonBody, keys, routeEfforts, roleRetry = false, safeguards = null, promptCacheKey = '', sessionId = '' }) {
@@ -1764,6 +1924,100 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
     return responsesInputKeys(items);
   };
 
+  // ---------- parallel compaction (3 parts at once, mirrors Claude Code 2.1.333+) ----------
+  if (COMPACT_PARALLEL_ENABLED && isCompactionRequest(jsonBody)) {
+    try {
+      const t0 = Date.now();
+      const tr = compactTargetRoute(providerId);
+      const partModel = tr ? tr.upstreamModel : '';
+      const partEffort = COMPACT_EFFORT ? clampEffort(COMPACT_EFFORT, tr && Array.isArray(tr.efforts) ? tr.efforts : []) : '';
+      log('COMPACT-PARALLEL', 'provider=' + providerId, 'model=' + upstreamModel + (partModel ? '->' + partModel : ''), 'effort=' + (partEffort || 'inherit'), 'parts=3', 'raw=' + fullRaw);
+      const callPart = async (part) => {
+        const partReq = JSON.parse(JSON.stringify(rReq));
+        if (partModel) partReq.model = partModel;
+        if (partEffort) partReq.reasoning = { ...(partReq.reasoning && typeof partReq.reasoning === 'object' ? partReq.reasoning : {}), effort: partEffort, summary: 'auto' };
+        const added = appendCompactAddendum(partReq.input, compactPartAddendum(part.list));
+        if (!added) throw new Error('compaction prompt marker not found in request input');
+        const pjson = JSON.stringify(partReq);
+        const zb = await maybeZstd(pjson, true);
+        const h = { ...headers };
+        if (zb.enc) h['content-encoding'] = zb.enc;
+        const signal = (typeof AbortSignal.any === 'function') ? AbortSignal.any([abortCtl.signal, AbortSignal.timeout(60 * 60 * 1000)]) : abortCtl.signal;
+        let r = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers: h, body: zb.body, signal }, log);
+        if (r && !r.ok && zb.enc && [400, 413, 415].includes(r.status)) {
+          try { if (r.body && typeof r.body.cancel === 'function') await r.body.cancel(); } catch {}
+          const h2 = { ...headers }; delete h2['content-encoding'];
+          r = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers: h2, body: zb.rawBody, signal }, log);
+        }
+        if (!r || !r.ok) {
+          const tx = r ? await r.text().catch(() => '') : '';
+          throw new Error('compact part HTTP ' + (r ? r.status : '?') + ' ' + String(tx).slice(0, 200));
+        }
+        const dec = new TextDecoder();
+        let b = '', out = '', u = null, done = false;
+        for await (const ch of r.body) {
+          if (clientGone) throw new Error('client gone');
+          b += dec.decode(ch, { stream: true });
+          let sep;
+          while ((sep = b.search(/\r?\n\r?\n/)) !== -1) {
+            const raw = b.slice(0, sep);
+            b = b.slice(sep + (b[sep] === '\r' ? 4 : 2));
+            let ds = '';
+            for (const l of raw.split(/\r?\n/)) if (l.startsWith('data:')) ds += (ds ? '\n' : '') + l.slice(5).trimStart();
+            if (!ds || ds === '[DONE]') continue;
+            let ev; try { ev = JSON.parse(ds); } catch { continue; }
+            if (ev.type === 'response.output_text.delta') out += String(ev.delta || '');
+            else if (ev.type === 'response.output_text.done' && !out) out = String(ev.text || '');
+            else if (ev.type === 'response.completed' || ev.type === 'response.incomplete') { u = (ev.response && ev.response.usage) || u; done = true; break; }
+            else if (ev.type === 'response.failed' || ev.type === 'error') {
+              const er = (ev.response && ev.response.error) || ev.error || ev;
+              throw new Error('compact part ' + (er.code || 'error') + ': ' + String(er.message || '').slice(0, 200));
+            }
+          }
+          if (done) break;
+        }
+        if (!out.trim()) throw new Error('compact part returned no text');
+        return { text: out, usage: u || {} };
+      };
+      const results = await Promise.all(COMPACT_PARTS.map(callPart));
+      const strip = (t) => {
+        let s = String(t || '').trim();
+        const m = /<summary>([\s\S]*?)<\/summary>/i.exec(s);
+        if (m) s = m[1].trim();
+        return s;
+      };
+      const bodyText = results.map((x, i) => (i === 0 ? '' : '\n\n') + strip(x.text)).join('');
+      const joined = '<summary>\n' + bodyText + '\n</summary>';
+      const u0 = results[0].usage || {};
+      const inTotal = Number(u0.input_tokens || 0) || 0;
+      const cachedTok = Number((u0.input_tokens_details && u0.input_tokens_details.cached_tokens) || 0) || 0;
+      const writeTok = Number((u0.input_tokens_details && u0.input_tokens_details.cache_write_tokens) || 0) || 0;
+      const partOuts = results.map((x) => Number((x.usage || {}).output_tokens || 0) || 0);
+      const outSum = partOuts.reduce((s, n) => s + n, 0);
+      const usage = { input_tokens: Math.max(0, inTotal - cachedTok - writeTok), output_tokens: outSum, cache_read_input_tokens: cachedTok, cache_creation_input_tokens: writeTok };
+      if (inTotal > 0) recordCtxUsage(ctxKey, inTotal, fullRaw);
+      if (clientStream) {
+        beginSse();
+        const idx = startBlock({ type: 'text', text: '' });
+        sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: joined } });
+        sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
+        sseWrite(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage });
+        sseWrite(res, 'message_stop', { type: 'message_stop' });
+        res.end();
+      } else {
+        const outBody = { id: msgId, type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [{ type: 'text', text: joined }], stop_reason: 'end_turn', stop_sequence: null, usage };
+        json(res, 200, outBody);
+      }
+      log('COMPACT-PARALLEL-DONE', 'provider=' + providerId, 'ms=' + (Date.now() - t0), 'parts=3', 'stop=end_turn', 'in=' + usage.input_tokens, 'cr=' + cachedTok, 'cw=' + writeTok, 'out=' + outSum, 'parts_out=' + partOuts.join('/'));
+      return { ok: true };
+    } catch (e) {
+      if (clientGone) { log('CLIENT-ABORT', 'provider=' + providerId, 'compact-parallel'); return { ok: false }; }
+      log('COMPACT-PARALLEL-FALLBACK', 'provider=' + providerId, short(e, 260));
+      if (res.headersSent) { try { res.end(); } catch {} return { ok: false }; }
+      // fall through to the ordinary single-request path below
+    }
+  }
+
   // ---------- stateful WebSocket transport ----------
   const wsKey = responsesWsEligible(provider, sessionId) ? sessionId + '|' + upstreamModel : '';
   let wsFinished = false;
@@ -1831,8 +2085,22 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
               st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = '';
               return { ok: false };
             }
+            const errCode = String((e && e.code) || '');
+            if (attempt === 0 && (errCode === 'websocket_connection_limit_reached' || /websocket_connection_limit_reached/i.test(msg))) {
+              log('WS-RETRY-CONNLIMIT', 'provider=' + providerId, msg);
+              try { st.client.close('connection_limit'); } catch {}
+              st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = '';
+              mode = 'full'; deltaInput = null; prevId = '';
+              continue;
+            }
             if (attempt === 0 && useDelta && /previous_response_id/i.test(msg)) {
               log('WS-RETRY-FULL', 'provider=' + providerId, msg);
+              st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = '';
+              mode = 'full'; deltaInput = null; prevId = '';
+              continue;
+            }
+            if (attempt === 0 && !sawEvent && !res.headersSent && e && (e.wsClose || /^ws (closed|ended)\b/.test(msg))) {
+              log('WS-RETRY-CLOSE', 'provider=' + providerId, msg);
               st.responseId = ''; st.inputKeys = null; st.assistantKeys = []; st.propsKey = '';
               mode = 'full'; deltaInput = null; prevId = '';
               continue;
@@ -1874,7 +2142,7 @@ async function handleResponses({ res, providerId, provider, routeId, upstreamMod
   if (!wsFinished) {
     const zb = await maybeZstd(rReqJson, true);
     if (zb.enc) headers['content-encoding'] = zb.enc;
-    const upstreamSignal = (typeof AbortSignal.any === 'function') ? AbortSignal.any([abortCtl.signal, AbortSignal.timeout(1200000)]) : abortCtl.signal;
+    const upstreamSignal = (typeof AbortSignal.any === 'function') ? AbortSignal.any([abortCtl.signal, AbortSignal.timeout(60 * 60 * 1000)]) : abortCtl.signal;
     let upstream;
     try {
       upstream = await guardedOpenAIFetch(provider.baseUrl + '/responses', { method: 'POST', headers, body: zb.body, signal: upstreamSignal }, log);
@@ -2052,6 +2320,85 @@ async function handleAnthropic({ res, providerId, provider, routeId, upstreamMod
   const abortCtl = new AbortController();
   let clientGone = false;
   res.once('close', () => { if (!res.writableEnded) { clientGone = true; try { abortCtl.abort(); } catch {} } });
+  // ---------- parallel compaction for Anthropic-protocol providers (GATEWAY_COMPACT_ROUTES) ----------
+  if (COMPACT_PARALLEL_ENABLED && isCompactionRequest(jsonBody)) {
+    const tr = compactTargetRoute(providerId);
+    if (tr) {
+      try {
+        const t0 = Date.now();
+        const partEffort = COMPACT_EFFORT ? clampEffort(COMPACT_EFFORT, Array.isArray(tr.efforts) ? tr.efforts : []) : '';
+        log('COMPACT-PARALLEL', 'provider=' + providerId, 'proto=anthropic', 'model=' + (reqModel || upstreamModel) + '->' + tr.upstreamModel, 'effort=' + (partEffort || 'inherit'), 'parts=3');
+        const callPart = async (part) => {
+          const pb = JSON.parse(JSON.stringify(jsonBody));
+          delete pb.safeguards;
+          pb.model = tr.upstreamModel;
+          if (partEffort) {
+            pb.output_config = { ...(pb.output_config && typeof pb.output_config === 'object' ? pb.output_config : {}), effort: partEffort };
+            if (typeof pb.reasoning_effort === 'string') pb.reasoning_effort = partEffort;
+          }
+          if (!appendCompactAddendum(pb, compactPartAddendum(part.list))) throw new Error('compaction prompt marker not found');
+          const pjson = JSON.stringify(pb);
+          const signal = (typeof AbortSignal.any === 'function') ? AbortSignal.any([abortCtl.signal, AbortSignal.timeout(60 * 120 * 1000)]) : abortCtl.signal;
+          let r;
+          try { r = await fetchWithRetry(provider.baseUrl + '/v1/messages', { method: 'POST', headers, body: pjson, signal }, providerId + '/messages'); }
+          catch (e) { throw new Error('compact part fetch: ' + short(e, 160)); }
+          if (!r || !r.ok) { const tx = r ? await r.text().catch(() => '') : ''; throw new Error('compact part HTTP ' + (r ? r.status : '?') + ' ' + String(tx).slice(0, 200)); }
+          const dec = new TextDecoder();
+          let b = '', out = '', u = null;
+          for await (const ch of r.body) {
+            if (clientGone) throw new Error('client gone');
+            b += dec.decode(ch, { stream: true });
+            let sep;
+            while ((sep = b.search(/\r?\n\r?\n/)) !== -1) {
+              const raw = b.slice(0, sep);
+              b = b.slice(sep + (b[sep] === '\r' ? 4 : 2));
+              let ds = '';
+              for (const l of raw.split(/\r?\n/)) if (l.startsWith('data:')) ds += (ds ? '\n' : '') + l.slice(5).trimStart();
+              if (!ds || ds === '[DONE]') continue;
+              let ev; try { ev = JSON.parse(ds); } catch { continue; }
+              if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') out += String(ev.delta.text || '');
+              else if (ev.type === 'message_start' && ev.message && ev.message.usage) u = ev.message.usage;
+              else if (ev.type === 'message_delta' && ev.usage) u = { ...(u || {}), ...ev.usage };
+              else if (ev.type === 'error') { const er = ev.error || ev; throw new Error('compact part ' + (er.type || 'error') + ': ' + String(er.message || '').slice(0, 200)); }
+            }
+          }
+          if (!out.trim()) throw new Error('compact part returned no text');
+          return { text: out, usage: u || {} };
+        };
+        const results = await Promise.all(COMPACT_PARTS.map(callPart));
+        const strip = (t) => { let s = String(t || '').trim(); const m = /<summary>([\s\S]*?)<\/summary>/i.exec(s); return m ? m[1].trim() : s; };
+        const bodyText = results.map((x, i) => (i === 0 ? '' : '\n\n') + strip(x.text)).join('');
+        const joined = '<summary>\n' + bodyText + '\n</summary>';
+        const u0 = results[0].usage || {};
+        const inTok = Number(u0.input_tokens || 0) || 0;
+        const crTok = Number(u0.cache_read_input_tokens || 0) || 0;
+        const cwTok = Number(u0.cache_creation_input_tokens || 0) || 0;
+        const partOuts = results.map((x) => Number((x.usage || {}).output_tokens || 0) || 0);
+        const outSum = partOuts.reduce((s, n) => s + n, 0);
+        const usage = { input_tokens: inTok, output_tokens: outSum, cache_read_input_tokens: crTok, cache_creation_input_tokens: cwTok };
+        if (inTok + crTok + cwTok > 0) recordCtxUsage(ctxKey, inTok + crTok + cwTok, ctxBytes);
+        if (jsonBody.stream) {
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
+          sseWrite(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + newId('gw'), type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: startUsage.input_tokens || 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } });
+          sseWrite(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+          sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: joined } });
+          sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+          sseWrite(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage });
+          sseWrite(res, 'message_stop', { type: 'message_stop' });
+          res.end();
+        } else {
+          json(res, 200, { id: 'msg_' + newId('gw'), type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [{ type: 'text', text: joined }], stop_reason: 'end_turn', stop_sequence: null, usage });
+        }
+        log('COMPACT-PARALLEL-DONE', 'provider=' + providerId, 'proto=anthropic', 'ms=' + (Date.now() - t0), 'parts=3', 'stop=end_turn', 'in=' + usage.input_tokens, 'cr=' + crTok, 'cw=' + cwTok, 'out=' + outSum, 'parts_out=' + partOuts.join('/'));
+        return { ok: true };
+      } catch (e) {
+        if (clientGone) { log('CLIENT-ABORT', 'provider=' + providerId, 'compact-parallel'); return { ok: false }; }
+        log('COMPACT-PARALLEL-FALLBACK', 'provider=' + providerId, short(e, 260));
+        if (res.headersSent) { try { res.end(); } catch {} return { ok: false }; }
+      }
+    }
+  }
+
   let upstream;
   try {
     upstream = await fetchWithRetry(provider.baseUrl + '/v1/messages', { method: 'POST', headers, body: upBody, signal: abortCtl.signal }, providerId + '/messages');
@@ -2667,6 +3014,17 @@ async function handle(req, res) {
       log('REQ', req.method, url.pathname + url.search, 'len=' + body.length, 'model=(unparsed)->' + upstreamModel);
     }
     log('ROUTE', 'provider=' + providerId, 'proto=' + provider.protocol, 'model=' + (reqModel || '?') + '->' + upstreamModel, 'route=' + routeId + (fallback ? ' fallback=default' : ''), 'geo=' + (blocked.length ? 'check[' + blocked.join(',') + ']' : 'skip'));
+
+    // Local startup health probe (Claude Desktop ConfigHealth): a single "." user message with max_tokens=1,
+    // no system/tools/stream. Answer locally so the provider never receives any ping at launch.
+    if (process.env.GATEWAY_LOCAL_HEALTHCHECK !== '0' && jsonBody && typeof jsonBody === 'object' && jsonBody.stream !== true && Number(jsonBody.max_tokens) === 1 && !jsonBody.system && !jsonBody.thinking && !jsonBody.output_config && (!jsonBody.tools || (Array.isArray(jsonBody.tools) && jsonBody.tools.length === 0)) && (jsonBody.safeguards === undefined)) {
+      const msgs = jsonBody.messages;
+      const isDotMsg = msgs && Array.isArray(msgs) && msgs.length === 1 && msgs[0] && msgs[0].role === 'user' && (msgs[0].content === '.' || (Array.isArray(msgs[0].content) && msgs[0].content.length === 1 && msgs[0].content[0] && msgs[0].content[0].type === 'text' && msgs[0].content[0].text === '.'));
+      if (isDotMsg) {
+        log('LOCAL-HEALTH', 'model=' + (reqModel || '?') + '->' + upstreamModel, 'provider=' + providerId, 'not forwarded');
+        return json(res, 200, { id: 'msg_local_health', type: 'message', role: 'assistant', model: reqModel || upstreamModel, content: [{ type: 'text', text: '.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 0, output_tokens: 1 } });
+      }
+    }
 
     // Input capability gate: reject unsupported media locally with a clear error instead of a cryptic upstream 503.
     {
